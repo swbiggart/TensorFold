@@ -158,7 +158,7 @@ __device__ __forceinline__ void utq_build_expert_tiles_impl(
     for (uint32_t base = 0u; base < E; base += 256u) {
         const uint32_t e = base + tid;
         const uint32_t c = (e < E) ? d_counts[e] : 0u;
-        const uint32_t nt = (c + 31u) >> 5;
+        const uint32_t nt = (c + 63u) >> 6;
 
         uint32_t ir = c;
         uint32_t it = nt;
@@ -215,11 +215,11 @@ __device__ __forceinline__ void utq_build_expert_tiles_impl(
         if (cnt == 0u) continue;
         const uint32_t base_row = d_offsets[e];
         const uint32_t base_tile = d_tile_offsets[e];
-        const uint32_t nt = (cnt + 31u) >> 5;
+        const uint32_t nt = (cnt + 63u) >> 6;
         for (uint32_t t = 0u; t < nt; ++t) {
             if (base_tile + t >= max_tiles) break;
-            const uint32_t m_off = t * 32u;
-            const uint32_t m_cnt = (cnt - m_off < 32u) ? (cnt - m_off) : 32u;
+            const uint32_t m_off = t * 64u;
+            const uint32_t m_cnt = (cnt - m_off < 64u) ? (cnt - m_off) : 64u;
             d_tiles[base_tile + t] = UtqExpertTile{ e, base_row + m_off, m_cnt, 0u };
         }
     }

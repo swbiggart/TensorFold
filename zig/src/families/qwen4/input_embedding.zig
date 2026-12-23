@@ -32,6 +32,43 @@ pub const Trellis = struct {
     pub fn lookup(self: Trellis, id: usize, out: []u16) !void {
         try utq.format.decodeRowBf16(self.words, self.scales, self.signs, id, self.n_rt, self.n_cb, self.bpw_x2, self.cb, out);
     }
+
+    pub fn lookupBatch(self: Trellis, tokens: []const u32, hidden: usize, streams: usize, out: []u16) !void {
+        const Part = struct {
+            self: Trellis,
+            tokens: []const u32,
+            hidden: usize,
+            streams: usize,
+            out: []u16,
+            failed: ?anyerror = null,
+            fn run(q: *@This()) void {
+                for (q.tokens, 0..) |tok, r| {
+                    const first = q.out[r * q.streams * q.hidden ..][0..q.hidden];
+                    q.self.lookup(tok, first) catch |err| {
+                        q.failed = err;
+                        return;
+                    };
+                    for (1..q.streams) |s| @memcpy(q.out[(r * q.streams + s) * q.hidden ..][0..q.hidden], first);
+                }
+            }
+        };
+        var parts: [24]Part = undefined;
+        var threads: [24]?std.Thread = @splat(null);
+        const want: usize = if (tokens.len < 64) 1 else @min(parts.len, std.Thread.getCpuCount() catch 8);
+        const each = try std.math.divCeil(usize, @max(tokens.len, 1), want);
+        const stride = try std.math.mul(usize, streams, hidden);
+        var used: usize = 0;
+        var at: usize = 0;
+        while (at < tokens.len) : (used += 1) {
+            const n = @min(each, tokens.len - at);
+            parts[used] = .{ .self = self, .tokens = tokens[at..][0..n], .hidden = hidden, .streams = streams, .out = out[at * stride ..][0 .. n * stride] };
+            at += n;
+        }
+        for (1..@max(used, 1)) |i| threads[i] = std.Thread.spawn(.{}, Part.run, .{&parts[i]}) catch null;
+        for (parts[0..used], threads[0..used]) |*q, t| if (t == null) q.run();
+        for (threads[0..used]) |t| if (t) |live| live.join();
+        for (parts[0..used]) |q| if (q.failed) |err| return err;
+    }
 };
 
 pub const Residency = enum { auto, device, host };

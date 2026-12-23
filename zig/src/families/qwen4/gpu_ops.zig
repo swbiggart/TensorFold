@@ -58,7 +58,8 @@ pub fn Ops(comptime G: type) type {
         pub fn projectTwo(o: *Self, a: Model.Matrix, b: Model.Matrix, x: Tensor) ![2]Tensor {
             if (comptime @hasDecl(G, "projectPair")) {
                 const most: usize = if (@hasDecl(G, "projection_rows")) G.projection_rows else x.rows;
-                const eligible = a.exl3_halves != 0 and b.exl3_halves != 0 and o.trace == null;
+                const eligible = ((a.exl3_halves != 0 and b.exl3_halves != 0) or
+                    (x.rows <= 8 and a.params.format == .bf16 and b.params.format == .bf16 and !a.isUtq() and !b.isUtq() and !a.isFitq() and !b.isFitq() and a.exl3_halves == 0 and b.exl3_halves == 0)) and o.trace == null;
                 if (eligible and x.rows != 0 and x.rows <= most and x.rows <= 16 and x.kind == .bf16 and x.width == a.params.k and x.width == b.params.k) {
                     const mark = o.scratch.used;
                     const ya = try o.take(x.rows, @intCast(a.params.n));
@@ -67,13 +68,21 @@ pub fn Ops(comptime G: type) type {
                     try o.scratch.rewind(mark);
                 }
             }
+            o.shareInput(true);
+            defer o.shareInput(false);
             return .{ try o.project(a, x), try o.project(b, x) };
+        }
+        /// UTQ matrices that share signs rotate one input once while nothing else writes it.
+        fn shareInput(o: *Self, on: bool) void {
+            if (comptime @hasField(G, "utq") and @hasDecl(G, "UtqWeights") and G.UtqWeights != void) {
+                if (comptime @hasDecl(G.UtqWeights, "shareInput")) if (o.gpu.utq) |*u| u.shareInput(on);
+            }
         }
         pub fn project(o: *Self, matrix: Model.Matrix, x: Tensor) !Tensor {
             if (x.rows == 0 or x.width != matrix.params.k or x.kind != .bf16) return o.refuse(matrix, x);
             const y = try o.take(x.rows, @intCast(matrix.params.n));
             const most: usize = if (@hasDecl(G, "projection_rows")) G.projection_rows else x.rows;
-            const wide_utq = @hasDecl(G, "UtqWeights") and G.kind == .cuda and G.UtqWeights != void and matrix.isUtq();
+            const wide_utq = @hasDecl(G, "UtqWeights") and G.kind == .cuda and G.UtqWeights != void and (matrix.isUtq() or (o.gpu.utq != null and matrix.params.format == .bf16));
             if (x.rows <= most or wide_utq) {
                 try o.gpu.project(matrix, x, y);
                 return y;
@@ -354,6 +363,8 @@ pub fn Ops(comptime G: type) type {
             if (comptime @hasDecl(G, "projectPacked")) {
                 if (try o.gpu.projectPacked(matrices, x, out)) return out;
             }
+            o.shareInput(true);
+            defer o.shareInput(false);
             // One row's columns are contiguous, so on Metal and CUDA each product is written into its own slice.
             if (x.rows == 1 and G.kind != .vulkan) {
                 var col: usize = 0;

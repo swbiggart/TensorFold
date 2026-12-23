@@ -287,23 +287,26 @@ pub fn WithMtpProbe(comptime C: type, comptime Probe: type) type {
         /// Group two compatible EXL3 projections. A refusal queues no work.
         pub fn pairedExperts(g: *Self, arena: *Scratch, layer: usize, l: *const Model.Layer, x: Tensor, logits: Tensor) !?Tensor {
             try g.backend.checkHealthy();
-            if (Exl3 == void or g.trace != null or g.profile != null) return null;
+            if (Exl3 == void or g.trace != null or g.profile != null or x.rows == 0 or x.rows > 16) return null;
             const e = if (g.exl3) |*v| v else return null;
-            if (e.lane == null or x.rows == 0 or x.rows > 16) return null;
-            const dense = l.dense orelse return null;
-            const router = l.shared_router orelse return null;
-            return e.parallel(g, arena, layer, dense, router, x, logits);
+            if (e.lane == null) return null;
+            return e.parallel(g, arena, layer, l.dense orelse return null, l.shared_router orelse return null, x, logits);
+        }
+        pub fn utqSharedSwiglu(g: *Self, gate: Model.Matrix, up: Model.Matrix, x: Tensor, out: Tensor) !bool {
+            return if (UtqWeights != void) (if (g.utq) |*u| u.sharedGateUpSwigluM1(g.backend.stream, gate, up, x, out) else false) else false;
         }
         pub fn projectPair(g: *Self, a: Model.Matrix, b: Model.Matrix, x: Tensor, ya: Tensor, yb: Tensor) !bool {
-            if (Exl3 == void) return false;
-            if (a.exl3_halves == 0 or b.exl3_halves == 0 or x.rows > 16) return false;
-            if (ya.rows != x.rows or yb.rows != x.rows or ya.width != a.params.n or yb.width != b.params.n) return false;
-            const exl3 = if (g.exl3) |*v| v else return false;
-            return exl3.projectPair(g.backend.stream, a, b, x, ya, yb);
+            if (UtqWeights != void) if (g.utq) |*u| if (try u.projectPair(g.backend.stream, a, b, x, ya, yb)) return true;
+            if (Exl3 == void or a.exl3_halves == 0 or b.exl3_halves == 0 or x.rows > 16 or ya.rows != x.rows or yb.rows != x.rows or ya.width != a.params.n or yb.width != b.params.n) return false;
+            return if (g.exl3) |*v| v.projectPair(g.backend.stream, a, b, x, ya, yb) else false;
+        }
+        pub fn projectPacked(g: *Self, matrices: []const Model.Matrix, x: Tensor, out: Tensor) !bool {
+            return if (UtqWeights != void and (x.rows <= 16 or x.rows >= 64) and g.trace == null) (if (g.utq) |*u| u.projectPacked(g, matrices, x, out) else false) else false;
         }
         pub fn planFor(b: *B, c: *const cfg.Config, weights: u64, o: @import("native_admission.zig").Options, p: *cfg.Problem) !@import("native_admission.zig").Plan {
             var plan = try @import("native_admission.zig").Plan.make(c, .cuda, weights, o, p);
-            const projection = try @import("cuda_projection_memory.zig").Plan.fit(c, try core.weight_only.fastProjEnabled(), o.budget - plan.device - (if (o.shared_pool) o.embedding.pinned else 0));
+            const fast = @import("cuda_fast_projection.zig").selected(c, try Projection.Kernels.fastOverride(@import("sys").environment.rawText("TF_QWEN4_FAST_PROJ")));
+            const projection = try @import("cuda_projection_memory.zig").Plan.fit(c, fast, o.budget - plan.device - (if (o.shared_pool) o.embedding.pinned else 0));
             plan.auxiliary = try std.math.add(usize, plan.auxiliary, projection.bytes());
             plan.device = try std.math.add(u64, plan.device, projection.bytes());
             b.projection = projection;
@@ -327,6 +330,7 @@ pub fn WithMtpProbe(comptime C: type, comptime Probe: type) type {
                 if (w.utq_int8_gs64) return u.projectInt8Gs64(g.backend.stream, w, x, y);
                 return u.projectTrellis(g.backend.stream, w, x, y);
             }
+            if (UtqWeights != void and x.rows > 16 and w.params.format == .bf16) if (g.utq) |*u| if (try u.projectBf16Wide(g.backend.stream, w, x, y)) return;
             if (Fitq != void and w.isFitq()) return (if (g.fitq) |*v| v else return error.MissingFitq).project(g.backend.stream, w, x, y);
             if (Exl3 != void and w.exl3_halves != 0) return (if (g.exl3) |*v| v else return error.Qwen4RoutedLayer).project(g.backend.stream, w, x, y);
             if (x.rows > projection_rows) return error.Qwen4ProjectionShape;

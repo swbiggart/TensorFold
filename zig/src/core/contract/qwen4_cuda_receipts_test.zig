@@ -6,6 +6,7 @@ const fast = @import("weight_only_fast_records.zig");
 const tiles = @import("projection_tile_records.zig");
 const hcn = @import("qwen4_hcn_rows.zig");
 const m1_opt = @import("qwen4_m1_opt_records.zig");
+const utq_cuda = @import("utq_cuda_records.zig");
 fn fiveSm(name: []const u8) bool {
     for (fast.cuda ++ tiles.cuda ++ hcn.cuda) |r| if (std.mem.eql(u8, r.launch.name, name)) return true;
     return false;
@@ -15,7 +16,7 @@ fn isM1Opt(name: []const u8) bool {
     return false;
 }
 fn isM1OptPending(name: []const u8) bool {
-    for (m1_opt.pending) |r| if (std.mem.eql(u8, r.launch.name, name)) return true;
+    for (m1_opt.pending ++ utq_cuda.qwen4_hcn_gs64) |r| if (std.mem.eql(u8, r.launch.name, name)) return true;
     return false;
 }
 test "Qwen4 CUDA receipts: fresh 13.0 resources fit five SMs without qualifying another compiler" {

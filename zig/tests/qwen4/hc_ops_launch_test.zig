@@ -280,7 +280,7 @@ test "Qwen4 HC ops: CUDA row pairs select both stages together and refuse incomp
     for (&table, 0..) |*tiles, f| for (tiles, 0..) |*pair, r| {
         for (pair, 0..) |*fn_, side| fn_.* = .{ .d = &d, .handle = @ptrFromInt(1 + f * 10 + r * 2 + side) };
     };
-    g.hcn_rows = table;
+    g.hcn_rows = .{ .base = table };
     const buf: cuda.DeviceBuffer = .{ .d = &d, .ptr = 0x1000, .len = 1 << 24 };
     var scratch: Arena = .{ .backend = undefined, .buffer = buf, .capacity = buf.len };
     var x: Arena.Tensor = .{ .buffer = buf, .offset = 0, .rows = 3, .width = 8192, .kind = .bf16 };

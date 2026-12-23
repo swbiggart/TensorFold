@@ -68,6 +68,8 @@ pub const Gs64Case = struct {
     w_ptr: u64 = 0,
     s_ptr: u64 = 0,
     x_ptr: u64 = 0,
+    p_ptr: u64 = 0,
+    p_len: usize = 0,
     out_ptr: u64 = 0,
 
     pub fn deinit(self: *Gs64Case) void {
@@ -138,6 +140,9 @@ pub const Gs64Case = struct {
         self.w_ptr = try self.rig.input(std.mem.sliceAsBytes(host_w));
         self.s_ptr = try self.rig.input(std.mem.sliceAsBytes(host_s));
         self.x_ptr = try self.rig.input(std.mem.sliceAsBytes(d.x));
+        const plan = try cuda.utq.gs64Plan(@intCast(shape.rows), @intCast(shape.n), @intCast(shape.k));
+        self.p_len = @max(plan.partial_bytes, 64);
+        self.p_ptr = try self.rig.scratch(self.p_len);
         self.out_ptr = try self.rig.output(shape.rows * shape.n * 2);
         return true;
     }
@@ -145,7 +150,7 @@ pub const Gs64Case = struct {
     pub fn run(self: *Gs64Case) !void {
         const sh = self.d.?.shape;
         const k: u32 = @intCast(if (self.control and sh.k > 64) sh.k - 64 else sh.k);
-        try self.kernels.launchInt8Gs64Bf16(self.rig.s, self.w_ptr, self.s_ptr, self.x_ptr, self.out_ptr, @intCast(sh.rows), @intCast(sh.n), k);
+        try self.kernels.launchInt8Gs64Bf16(self.rig.s, self.w_ptr, self.s_ptr, self.x_ptr, self.out_ptr, self.p_ptr, self.p_len, @intCast(sh.rows), @intCast(sh.n), k);
         try self.rig.s.synchronize();
     }
 

@@ -2,7 +2,10 @@
 
 #include "utq_common.cuh"
 #include "utq_decode.cuh"
+#include "utq_decode_fast.cuh"
 #include "utq_prefill.cuh"
+#include "utq_moe_fast.cuh"
+#include "utq_gemm_bf16.cuh"
 #include "utq_embed_moe.cuh"
 #include "utq_int8_gs64.cuh"
 
@@ -95,13 +98,93 @@ extern "C" __global__ void __launch_bounds__(256) utq_fill_dense_tiles(
     uint32_t n_tiles) {
     const uint32_t t = blockIdx.x * blockDim.x + threadIdx.x;
     if (t >= n_tiles) return;
-    const uint32_t m0 = t * 32u;
+    const uint32_t m0 = t * 64u;
     if (m0 >= n_tokens) {
         tiles[t] = UtqExpertTile{ 0u, 0u, 0u, 0u };
         return;
     }
-    const uint32_t cnt = (n_tokens - m0 < 32u) ? (n_tokens - m0) : 32u;
+    const uint32_t cnt = (n_tokens - m0 < 64u) ? (n_tokens - m0) : 64u;
     tiles[t] = UtqExpertTile{ 0u, m0, cnt, 0u };
+}
+
+extern "C" __global__ void __launch_bounds__(256, 2) utq_bf16_gemm_scaled(
+    const __nv_bfloat16* __restrict__ A,
+    const __nv_bfloat16* __restrict__ B,
+    const float* __restrict__ scales,
+    __nv_bfloat16* __restrict__ C,
+    uint32_t M,
+    uint32_t N,
+    uint32_t K,
+    uint32_t ldc,
+    uint32_t col_off) {
+    utq_bf16_gemm_swz_impl<128u, 128u>(A, B, scales, C, M, N, K, ldc, col_off);
+}
+
+extern "C" __global__ void __launch_bounds__(256, 2) utq_bf16_gemm_scaled_64(
+    const __nv_bfloat16* __restrict__ A,
+    const __nv_bfloat16* __restrict__ B,
+    const float* __restrict__ scales,
+    __nv_bfloat16* __restrict__ C,
+    uint32_t M,
+    uint32_t N,
+    uint32_t K,
+    uint32_t ldc,
+    uint32_t col_off) {
+    utq_bf16_gemm_swz_impl<64u, 128u>(A, B, scales, C, M, N, K, ldc, col_off);
+}
+
+extern "C" __global__ void __launch_bounds__(256) utq_pre_bf16_mixed(
+    const uint32_t* w, const float* sr, const __nv_bfloat16* x, const UtqExpertTile* tiles,
+    float* y, const int8_t* lut_blob, int N, int K,
+    const uint8_t* __restrict__ e_rate_cb, const uint64_t* __restrict__ e_word_off) {
+    utq_prefill_bf16_mixed_impl(w, sr, x, tiles, y, lut_blob, N, K, e_rate_cb, e_word_off);
+}
+
+extern "C" __global__ void __launch_bounds__(256) utq_dense_splitk_reduce_swiglu_bf16(
+    const float* __restrict__ d_part,
+    const float* __restrict__ gate_scales,
+    const float* __restrict__ up_scales,
+    uint16_t* __restrict__ Y_bf16,
+    uint32_t N_half,
+    int split_k) {
+    utq_dense_splitk_reduce_swiglu_impl(d_part, gate_scales, up_scales, Y_bf16, N_half, split_k);
+}
+
+extern "C" __global__ void __launch_bounds__(64) utq_bf16_pair_m1(
+    const __nv_bfloat16* __restrict__ x,
+    const __nv_bfloat16* __restrict__ wa,
+    const __nv_bfloat16* __restrict__ wb,
+    __nv_bfloat16* __restrict__ ya,
+    __nv_bfloat16* __restrict__ yb,
+    uint32_t na,
+    uint32_t nb,
+    uint32_t K,
+    uint32_t stride_a,
+    uint32_t stride_b) {
+    utq_bf16_pair_m1_impl(x, wa, wb, ya, yb, na, nb, K, stride_a, stride_b);
+}
+
+extern "C" __global__ void __launch_bounds__(256) utq_route_ranked(
+    const __nv_bfloat16* __restrict__ logits,
+    int* __restrict__ picks,
+    __nv_bfloat16* __restrict__ weights) {
+    utq_route_ranked_impl(logits, picks, weights);
+}
+
+extern "C" __global__ void __launch_bounds__(128) utq_moe_gu_mixed_b1(
+    const uint32_t* gw, const float* gs, const uint8_t* grc, const uint64_t* goff,
+    const uint32_t* uw, const float* us, const uint8_t* urc, const uint64_t* uoff,
+    const uint16_t* x, const uint32_t* signs, const uint32_t* eids,
+    float* gp, float* up, __nv_bfloat16* out,
+    const int8_t* lut_blob, uint32_t N, uint32_t K, uint32_t topk, int split_k, int signs_shared) {
+    utq_moe_gu_sk_mixed_b1_impl(gw, gs, grc, goff, uw, us, urc, uoff, x, signs, eids, gp, up, out, lut_blob, N, K, topk, split_k, signs_shared);
+}
+
+extern "C" __global__ void __launch_bounds__(128) utq_moe_down_mixed_b1(
+    const uint32_t* w, const float* s, const uint8_t* erc, const uint64_t* eoff,
+    const uint16_t* x, const uint32_t* signs, const uint32_t* eids, float* out,
+    const int8_t* lut_blob, uint32_t N, uint32_t K, uint32_t topk, int signs_shared) {
+    utq_moe_down_rot_mixed_b1_impl(w, s, erc, eoff, x, signs, eids, out, lut_blob, N, K, topk, signs_shared);
 }
 
 extern "C" __global__ void __launch_bounds__(256) utq_splitk_reduce_f32(
@@ -190,6 +273,33 @@ extern "C" __global__ void __launch_bounds__(256) utq_swiglu_bf16(
     out[idx] = __float2bfloat16_rn(utq_swiglu_act(gate[idx], up[idx], act_mode, limit, linear_beta));
 }
 
+extern "C" __global__ void __launch_bounds__(256) utq_splitk_reduce_swiglu_bf16(
+    const float* __restrict__ gate_part,
+    const float* __restrict__ up_part,
+    const float* __restrict__ gate_scales,
+    const float* __restrict__ up_scales,
+    const uint32_t* __restrict__ expert_ids,
+    __nv_bfloat16* __restrict__ out,
+    int N,
+    int n_groups,
+    int split_k) {
+    const int row = blockIdx.x * blockDim.x + threadIdx.x;
+    const int g = blockIdx.z;
+    if (row >= N || g >= n_groups) return;
+    const uint32_t e = expert_ids ? expert_ids[g] : static_cast<uint32_t>(g);
+    const size_t plane = static_cast<size_t>(n_groups) * N;
+    const size_t base = static_cast<size_t>(g) * N + row;
+    float sg = 0.0f;
+    float su = 0.0f;
+    for (int sk = 0; sk < split_k; ++sk) {
+        sg += gate_part[static_cast<size_t>(sk) * plane + base];
+        su += up_part[static_cast<size_t>(sk) * plane + base];
+    }
+    const float gv = sg * gate_scales[static_cast<size_t>(e) * N + row];
+    const float uv = su * up_scales[static_cast<size_t>(e) * N + row];
+    out[base] = __float2bfloat16_rn(utq_swiglu_act(gv, uv, 1u, 0.0f, 0.0f));
+}
+
 #define DEF_UTQ_CUDA_PAIR(CB, R) \
 extern "C" __global__ void __launch_bounds__(128) utq_dec_sk_cb##CB##_r##R##_b1( \
     const uint32_t* w, const float* sr, const __nv_bfloat16* x, const uint32_t* eids, \
@@ -223,7 +333,7 @@ extern "C" __global__ void __launch_bounds__(128, 5) utq_dense_tc_cb##CB##_r##R#
     UtqFusedDenseDesc desc, const __nv_bfloat16* x, float* part, uint16_t* y, const int8_t* lut, int ba, int sk) { \
     utq_dense_tc_decode_bf16_impl<CB##u, R##u, 32>(desc, x, part, y, lut, ba, sk); \
 } \
-extern "C" __global__ void __launch_bounds__(128) utq_pre_bf16_cb##CB##_r##R( \
+extern "C" __global__ void __launch_bounds__(256) utq_pre_bf16_cb##CB##_r##R( \
     const uint32_t* w, const float* sr, const __nv_bfloat16* x, const UtqExpertTile* tiles, \
     float* y, const int8_t* lut, int N, int K, __nv_bfloat16* dense, unsigned rows, \
     const uint8_t* __restrict__ e_rate_cb, const uint64_t* __restrict__ e_word_off) { \
@@ -232,6 +342,26 @@ extern "C" __global__ void __launch_bounds__(128) utq_pre_bf16_cb##CB##_r##R( \
 extern "C" __global__ void __launch_bounds__(128) utq_deq_bf16_cb##CB##_r##R( \
     const uint32_t* w, const float* sr, const int8_t* lut, uint16_t* out, uint32_t rt0, uint32_t rc, uint32_t K) { \
     utq_dequant_dense_bf16_impl<CB##u, R##u>(w, sr, lut, out, rt0, rc, K); \
+} \
+extern "C" __global__ void __launch_bounds__(128) utq_dense_rot1_cb##CB##_r##R##_b1( \
+    UtqFusedDenseDesc desc, const uint16_t* x, const uint32_t* signs, float* part, uint16_t* y, const int8_t* lut, int sk) { \
+    utq_dense_dec_rot_b1_impl<CB##u, R##u, 1, 4>(desc, x, signs, part, y, lut, sk); \
+} \
+extern "C" __global__ void __launch_bounds__(256) utq_dense_rot2_cb##CB##_r##R##_b1( \
+    UtqFusedDenseDesc desc, const uint16_t* x, const uint32_t* signs, float* part, uint16_t* y, const int8_t* lut, int sk) { \
+    utq_dense_dec_rot_b1_impl<CB##u, R##u, 2, 8>(desc, x, signs, part, y, lut, sk); \
+} \
+extern "C" __global__ void __launch_bounds__(128) utq_moe_gu_cb##CB##_r##R##_b1( \
+    const uint32_t* gw, const float* gs, const uint32_t* uw, const float* us, \
+    const uint16_t* x, const uint32_t* signs, const uint32_t* eids, \
+    float* gp, float* up, __nv_bfloat16* out, \
+    const int8_t* lut, uint32_t N, uint32_t K, uint32_t topk, int sk, int signs_shared) { \
+    utq_moe_gu_sk_b1_impl<CB##u, R##u>(gw, gs, uw, us, x, signs, eids, gp, up, out, lut, N, K, topk, sk, signs_shared); \
+} \
+extern "C" __global__ void __launch_bounds__(128) utq_moe_down_cb##CB##_r##R##_b1( \
+    const uint32_t* w, const float* s, const uint16_t* x, const uint32_t* signs, const uint32_t* eids, \
+    float* out, const int8_t* lut, uint32_t N, uint32_t K, uint32_t topk, int signs_shared) { \
+    utq_moe_down_rot_b1_impl<CB##u, R##u>(w, s, x, signs, eids, out, lut, N, K, topk, signs_shared); \
 } \
 extern "C" __global__ void __launch_bounds__(128) utq_emb_bf16_cb##CB##_r##R( \
     const uint32_t* w, const float* sr, const uint32_t* su, const int8_t* lut, const void* ids, \

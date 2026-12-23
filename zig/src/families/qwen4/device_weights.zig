@@ -423,6 +423,9 @@ pub fn Placed(comptime B: type) type {
         /// Batched parallel BF16 token embedding lookup + stream broadcast for prefill.
         pub fn lookupEmbedBatch(self: *Self, name: []const u8, tokens: []const u32, hidden: usize, streams: usize, out: []u16, problem: *cfg.Problem) !void {
             if (tokens.len == 0) return;
+            if (self.reader.utq_embedding) |table| {
+                if (std.mem.endsWith(u8, name, ".embed_tokens")) return table.lookupBatch(tokens, hidden, streams, out);
+            }
             try self.lookup(name, tokens[0], out[0..hidden], problem);
             for (1..streams) |s| @memcpy(out[s * hidden ..][0..hidden], out[0..hidden]);
             if (tokens.len == 1) return;

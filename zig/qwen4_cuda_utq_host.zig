@@ -69,11 +69,25 @@ test "CUDA UTQ gs64 signed weights use one IEEE half scale per 64 columns" {
     try t.expectEqual(384, bytes.weight);
     try t.expectEqual(12, bytes.scales);
     try t.expectError(error.InvalidAuxShape, C.utq.gs64Bytes(3, 96));
-    try t.expectError(error.InvalidAuxShape, C.utq.gs64Config(0, 1, 64));
-    try t.expectEqual(16, (try C.utq.gs64Config(16, 1, 64)).grid.y);
-    try t.expectEqual(5, (try C.utq.gs64Config(17, 5, 64)).grid.y);
-    try t.expectEqual(512, (try C.utq.gs64Config(2048, 8192, 256)).grid.y);
-    try t.expectEqual(65535, (try C.utq.gs64Config(300000, 3, 64)).grid.y);
+    try t.expectError(error.InvalidAuxShape, C.utq.gs64Plan(0, 1, 64));
+    try t.expectError(error.InvalidAuxShape, C.utq.gs64Plan(65535 * 64 + 1, 1, 64));
+    const Case = struct { m: u32, n: u32, k: u32, path: @FieldType(C.utq.Gs64Plan, "path"), grid: [3]u32, block: u32 = 128, partial: usize = 0 };
+    for ([_]Case{
+        .{ .m = 1, .n = 8192, .k = 256, .path = .decode, .grid = .{ 512, 1, 1 } },
+        .{ .m = 16, .n = 2048, .k = 4096, .path = .decode, .grid = .{ 512, 16, 1 } },
+        .{ .m = 1, .n = 4, .k = 8192, .path = .split, .grid = .{ 4, 1, 32 }, .partial = 32 * 4 * 4 },
+        .{ .m = 16, .n = 256, .k = 8192, .path = .decode, .grid = .{ 256, 16, 1 }, .block = 32 },
+        .{ .m = 1, .n = 256, .k = 2112, .path = .decode, .grid = .{ 256, 1, 1 }, .block = 32 },
+        .{ .m = 17, .n = 5, .k = 64, .path = .tile, .grid = .{ 1, 1, 1 }, .block = 256 },
+        .{ .m = 2048, .n = 8192, .k = 256, .path = .tile, .grid = .{ 128, 32, 1 }, .block = 256 },
+        .{ .m = 300000, .n = 33, .k = 64, .path = .tile, .grid = .{ 1, 4688, 1 }, .block = 256 },
+    }) |case| {
+        const plan = try C.utq.gs64Plan(case.m, case.n, case.k);
+        try t.expectEqual(case.path, plan.path);
+        try t.expectEqual(case.grid, [3]u32{ plan.config.grid.x, plan.config.grid.y, plan.config.grid.z });
+        try t.expectEqual(case.partial, plan.partial_bytes);
+        try t.expectEqual(case.block, plan.config.block.x);
+    }
     var codes: [64]u8 = @splat(0);
     codes[0] = 0x80;
     codes[63] = 127;
@@ -147,17 +161,60 @@ const Mock = struct {
     var prefill: u32 = 0;
     var decode: u32 = 0;
     var gs64: u32 = 0;
+    var rotated: u32 = 0;
     var dense_dec1: u32 = 0;
     var dense_dec1_gy: u32 = 0;
     var dense_dec1_gz: u32 = 0;
     var dense_dec1_bx: u32 = 0;
+    var fast_rot: u32 = 0;
+    var fast_rot_gy: u32 = 0;
+    var fast_rot_gz: u32 = 0;
+    var fast_swiglu: u32 = 0;
+    var fast_swiglu_gy: u32 = 0;
+    var fast_bf16_pair: u32 = 0;
+    var fast_bf16_pair_gy: u32 = 0;
+    var fast_moe: u32 = 0;
+    var fast_moe_gy: u32 = 0;
     var mapped: bool = false;
     var reductions: u32 = 0;
     var ragged: u32 = 0;
 
+    fn resetFast() void {
+        rotated = 0;
+        fast_rot = 0;
+        fast_rot_gy = 0;
+        fast_rot_gz = 0;
+        fast_swiglu = 0;
+        fast_swiglu_gy = 0;
+        fast_bf16_pair = 0;
+        fast_bf16_pair_gy = 0;
+        fast_moe = 0;
+        fast_moe_gy = 0;
+    }
+
     fn symbol(out: *abi.Function, _: abi.Module, key: [*:0]const u8) callconv(.c) abi.Result {
         const name = std.mem.span(key);
-        const tags = [_][]const u8{ "utq_build_expert_tiles", "utq_pre_bf16_", "utq_dec_sk_", "utq_int8_gs64_bf16", "utq_qwen4_mix", "utq_splitk_reduce" };
+        if (std.mem.eql(u8, name, "utq_pre_bf16_mixed")) {
+            out.* = @ptrFromInt(9);
+            return 0;
+        }
+        if (std.mem.startsWith(u8, name, "utq_moe_gu_") or std.mem.startsWith(u8, name, "utq_moe_down_")) {
+            out.* = @ptrFromInt(@as(usize, if (std.mem.indexOf(u8, name, "mixed") != null) 10 else 11));
+            return 0;
+        }
+        if (std.mem.startsWith(u8, name, "utq_dense_rot1_") or std.mem.startsWith(u8, name, "utq_dense_rot2_")) {
+            out.* = @ptrFromInt(12);
+            return 0;
+        }
+        if (std.mem.eql(u8, name, "utq_dense_splitk_reduce_swiglu_bf16")) {
+            out.* = @ptrFromInt(13);
+            return 0;
+        }
+        if (std.mem.eql(u8, name, "utq_bf16_pair_m1")) {
+            out.* = @ptrFromInt(14);
+            return 0;
+        }
+        const tags = [_][]const u8{ "utq_build_expert_tiles", "utq_pre_bf16_", "utq_dec_sk_", "utq_int8_gs64_", "utq_qwen4_mix", "utq_splitk_reduce" };
         for (tags, 1..) |tag, i| {
             if (std.mem.startsWith(u8, name, tag)) {
                 out.* = @ptrFromInt(i);
@@ -168,31 +225,52 @@ const Mock = struct {
             out.* = @ptrFromInt(8);
             return 0;
         }
-        out.* = @ptrFromInt(7);
+        out.* = @ptrFromInt(@as(usize, if (std.mem.eql(u8, name, "utq_prep_dense_bf16")) 7 else 15));
         return 0;
     }
 
     fn launch(f: abi.Function, _: c_uint, gy: c_uint, gz: c_uint, bx: c_uint, _: c_uint, _: c_uint, _: c_uint, _: abi.Stream, args: ?[*]?*anyopaque, _: ?[*]?*anyopaque) callconv(.c) abi.Result {
         const tag = @intFromPtr(f);
-        if (tag == 2 or tag == 3) {
-            const i: usize = if (tag == 2) 10 else 11;
+        if (tag == 2 or tag == 3 or tag == 9) {
+            const i: usize = if (tag == 9) 8 else if (tag == 2) 10 else 11;
             const rates = @as(*const u64, @ptrCast(@alignCast(args.?[i].?))).*;
             const offsets = @as(*const u64, @ptrCast(@alignCast(args.?[i + 1].?))).*;
             if ((rates == 0) != (offsets == 0)) return 1;
             if (rates != 0) ragged += 1;
+        } else if (tag == 10) {
+            ragged += 1;
         }
         switch (tag) {
             1 => grouped += 1,
-            2 => prefill += 1,
+            2, 9 => prefill += 1,
             3 => decode += 1,
+            10, 11 => {
+                decode += 1;
+                fast_moe += 1;
+                fast_moe_gy = gy;
+            },
             4 => gs64 += 1,
             5 => mapped = @as(*const u64, @ptrCast(@alignCast(args.?[6].?))).* != 0,
             6 => reductions += 1,
+            7 => rotated += 1,
             8 => {
                 dense_dec1 += 1;
                 dense_dec1_gy = gy;
                 dense_dec1_gz = gz;
                 dense_dec1_bx = bx;
+            },
+            12 => {
+                fast_rot += 1;
+                fast_rot_gy = gy;
+                fast_rot_gz = gz;
+            },
+            13 => {
+                fast_swiglu += 1;
+                fast_swiglu_gy = gy;
+            },
+            14 => {
+                fast_bf16_pair += 1;
+                fast_bf16_pair_gy = gy;
             },
             else => {},
         }
@@ -242,6 +320,23 @@ fn checkLaunches(store: *const Store, c: *const family.Config, cp: *const utq.pl
             try u.projectTrellis(stream, .{ .utq_name = @as(?[]const u8, entry.prefix) }, src, dst);
         }
     }
+    // Q, K and V share signs: M=1..8 use inline rotation (zero prep launches); M=16 rotates once inside a bracket.
+    if (store.getDense("layers.3.self_attn.q_proj") != null) {
+        const names = [_][]const u8{ "layers.3.self_attn.q_proj", "layers.3.self_attn.k_proj", "layers.3.self_attn.v_proj" };
+        for ([_]bool{ false, true, true }) |share| {
+            Mock.rotated = 0;
+            u.shareInput(share);
+            for (names) |name| {
+                const matrix = store.getDense(name).?;
+                try u.projectTrellis(stream, .{ .utq_name = @as(?[]const u8, name) }, Mock.tensor(&d, 16, matrix.eff_k, .bf16), Mock.tensor(&d, 16, matrix.eff_n, .bf16));
+            }
+            try t.expectEqual(@as(u32, if (share) 1 else 3), Mock.rotated);
+            const o_proj = store.getDense("layers.3.self_attn.o_proj").?;
+            try u.projectTrellis(stream, .{ .utq_name = @as(?[]const u8, "layers.3.self_attn.o_proj") }, Mock.tensor(&d, 16, o_proj.eff_k, .bf16), Mock.tensor(&d, 16, o_proj.eff_n, .bf16));
+            try t.expectEqual(@as(u32, if (share) 2 else 4), Mock.rotated);
+        }
+        u.shareInput(false);
+    }
     const Matrix = family.device_weights.Placed(G.Storage).Matrix;
     var w: Matrix = .{
         .params = .{ .rows = 1, .n = 4, .k = 8192, .format = .bf16, .group = 64, .scale_kind = .f16 },
@@ -263,23 +358,47 @@ fn checkLaunches(store: *const Store, c: *const family.Config, cp: *const utq.pl
         try u.projectInt8Gs64(stream, w, tensor(&d, rows, 8192, .bf16), tensor(&d, rows, 4, .bf16));
         try u.projectTrellis(stream, .{ .utq_name = @as(?[]const u8, "lm_head") }, x, tensor(&d, rows, c.vocab, .bf16));
         try u.routedExperts(stream, 0, x, tensor(&d, rows, c.experts, .bf16), gate, x, tensor(&d, rows, c.top_k, .i32), tensor(&d, rows, c.top_k, .bf16), x);
-        try t.expectEqual(1, Mock.gs64);
+        // Four outputs of 8192 columns split K and reduce up to 16 rows, then take one Tensor Core tile launch.
+        try t.expectEqual(@as(u32, if (rows > 16) 1 else 2), Mock.gs64);
         try t.expectEqual(@as(u32, if (rows > 16) 1 else 0), Mock.grouped);
         var launches: u32 = 0;
         var ragged: u32 = 0;
         var reductions: u32 = 0;
-        for (try u.expertWeights(0)) |expert| {
-            const count = @popCount(expert.pair_mask);
-            launches += count;
-            if (expert.e_rate_cb != 0) ragged += count;
-            if (uc.pickSplitK(expert.n, expert.k) > 1) reductions += 1;
+        const es = try u.expertWeights(0);
+        const head_w = store.getDense("lm_head").?;
+        const head_deq = rows >= 64 and @as(usize, head_w.n) * @as(usize, head_w.k) * 2 <= u.slot_out.len;
+        const g_split = uc.pickMoeSplitK(es[0].n, es[0].k, @intCast(c.top_k));
+        const fused_gu = rows <= 16 and g_split > 1 and es[0].n == es[1].n and es[0].k == es[1].k and
+            @as(usize, g_split) * rows * c.top_k * es[0].n * 4 <= u.gate_buf.len;
+        const gu_sk = @TypeOf(u.kernels.fast).pickMoeGuSplitK(es[0].k);
+        const m1_fast = rows <= 8 and es[0].signs == es[1].signs and es[0].signs_shared == es[1].signs_shared and
+            es[0].n == es[1].n and es[0].k == es[1].k and es[0].k <= 2048 and es[2].k <= 512;
+        if (m1_fast) {
+            launches = 2;
+            if (es[0].e_rate_cb != 0 or es[1].e_rate_cb != 0) ragged += 1;
+            if (es[2].e_rate_cb != 0) ragged += 1;
+            if (gu_sk > 1) reductions += 1;
+        } else {
+            for (es, 0..) |expert, ei| {
+                const count: u32 = if (rows > 16 and expert.e_rate_cb != 0) 1 else @popCount(expert.pair_mask);
+                launches += count;
+                if (expert.e_rate_cb != 0) ragged += count;
+                if (ei == 0 and fused_gu) {
+                    reductions += 1;
+                } else if (ei == 1 and fused_gu) {} else if (uc.pickMoeSplitK(expert.n, expert.k, @intCast(c.top_k)) > 1) reductions += 1;
+            }
         }
-        try t.expectEqual(if (rows > 16) launches + 1 else 0, Mock.prefill);
+        try t.expectEqual(if (rows > 16) launches + @as(u32, if (head_deq) 0 else 1) else 0, Mock.prefill);
         try t.expectEqual(if (rows > 16) 0 else launches, Mock.decode);
         try t.expectEqual(if (rows > 16) 0 else reductions, Mock.reductions);
         try t.expectEqual(ragged, Mock.ragged);
         try t.expectEqual(rows > 16, Mock.mapped);
     }
+    u.partial.len = 16 * 32 * 4 * 4 - 1;
+    Mock.gs64 = 0;
+    try t.expectError(error.ScratchCapacityExceeded, u.projectInt8Gs64(stream, w, Mock.tensor(&d, 16, 8192, .bf16), Mock.tensor(&d, 16, 4, .bf16)));
+    try t.expectEqual(0, Mock.gs64);
+    u.partial.len = layout.part_bytes;
     w.scales.len -= 1;
     try t.expectError(error.InvalidAuxShape, u.projectInt8Gs64(stream, w, Mock.tensor(&d, 1, 8192, .bf16), Mock.tensor(&d, 1, 4, .bf16)));
 }
@@ -333,6 +452,57 @@ test "CUDA UTQ dense dispatch stays row-invariant across M=1, 2, 4, 8" {
         try t.expectEqual(rows, Mock.dense_dec1_gy);
         try t.expectEqual(want_split, Mock.dense_dec1_gz);
         try t.expectEqual(@as(u32, 256), Mock.dense_dec1_bx);
+    }
+    const want_rot_sk = @TypeOf(kernels.fast).pickDenseM1SplitK(dw.n / 32, dw.k);
+    const mw: uc.MoeWeight = .{
+        .words = 0x1000,
+        .scales = 0x2000,
+        .signs = 0x3000,
+        .lut_i8 = 0x4000,
+        .n = 512,
+        .k = 2048,
+        .eff_n = 512,
+        .eff_k = 2048,
+        .bpw_x2 = 4,
+        .codebook = .gauss128_i8,
+        .num_experts = 256,
+        .signs_shared = true,
+    };
+    const md: uc.MoeWeight = .{
+        .words = 0x1800,
+        .scales = 0x2800,
+        .signs = 0x3800,
+        .lut_i8 = 0x4000,
+        .n = 2048,
+        .k = 512,
+        .eff_n = 2048,
+        .eff_k = 512,
+        .bpw_x2 = 4,
+        .codebook = .gauss128_i8,
+        .num_experts = 256,
+        .signs_shared = true,
+    };
+    for ([_]u32{ 1, 2, 4, 8 }) |rows| {
+        Mock.resetFast();
+        try kernels.fast.launchFusedDenseRotM1(kernels.dense_splitk_reduce, stream, &.{dw}, &.{0}, dw.n, 0x5000, 0x6000, 0x7000, rows);
+        try t.expectEqual(@as(u32, 1), Mock.fast_rot);
+        try t.expectEqual(rows, Mock.fast_rot_gy);
+        try t.expectEqual(want_rot_sk, Mock.fast_rot_gz);
+        Mock.resetFast();
+        try kernels.fast.launchSharedGateUpSwigluM1(stream, dw, dw, 0x5000, 0x6000, 0x7000, rows);
+        try t.expectEqual(@as(u32, 1), Mock.fast_rot);
+        try t.expectEqual(rows, Mock.fast_rot_gy);
+        try t.expectEqual(@as(u32, 1), Mock.fast_swiglu);
+        try t.expectEqual(rows, Mock.fast_swiglu_gy);
+        Mock.resetFast();
+        try kernels.fast.launchBf16PairM1(stream, 0x5000, 0x6000, 0x7000, 0x8000, 0x9000, 256, 1, 2048, rows, 256, 1);
+        try t.expectEqual(@as(u32, 1), Mock.fast_bf16_pair);
+        try t.expectEqual(rows, Mock.fast_bf16_pair_gy);
+        Mock.resetFast();
+        try kernels.fast.launchMoeGuSwigluM1(kernels.splitk_reduce_swiglu, stream, mw, mw, 0x5000, 0x6000, 0x7000, 0x8000, 0x9000, rows * 8, 8, 4);
+        try kernels.fast.launchMoeDownRotM1(stream, md, 0x9000, 0x6000, 0xa000, rows * 8);
+        try t.expectEqual(@as(u32, 2), Mock.fast_moe);
+        try t.expectEqual(rows * 8, Mock.fast_moe_gy);
     }
 }
 

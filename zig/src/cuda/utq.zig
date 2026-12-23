@@ -102,10 +102,10 @@ pub fn Backend(comptime utq: type) type {
             codebook: CodebookId,
         };
 
-        /// Exact tight upper bound on 32-row expert tiles for `slots` routed slots across `num_experts` experts.
+        /// Exact tight upper bound on 64-row expert tiles for `slots` routed slots across `num_experts` experts.
         pub fn maxExpertTiles(slots: u32, num_experts: u32) u32 {
             const k = @min(slots, num_experts);
-            return k + ((slots - k) >> 5);
+            return k + ((slots - k) >> 6);
         }
 
         pub const DenseKernel = enum { dec1, tc16, prefill };
@@ -122,7 +122,7 @@ pub fn Backend(comptime utq: type) type {
         /// Select a row-invariant dense kernel for decode/verify batches M=1..8 via grid.y = rows.
         pub fn denseDispatch(n: u32, k: u32, rows: u32) DenseDispatch {
             const n_rt = n / 32;
-            if (rows > 16) return .{ .kernel = .prefill, .grid_x = n_rt, .grid_y = (rows + 31) / 32, .block_x = 128, .split_k = 1, .reduce_scale = 1 };
+            if (rows > 16) return .{ .kernel = .prefill, .grid_x = n_rt, .grid_y = (rows + 63) / 64, .block_x = 256, .split_k = 1, .reduce_scale = 1 };
             const split = pickSplitK(n, k);
             if (rows <= 8) return .{ .kernel = .dec1, .grid_x = (n_rt + 1) / 2, .grid_y = rows, .block_x = 256, .split_k = split, .reduce_scale = utq.format.inv_128_f32 };
             return .{ .kernel = .tc16, .grid_x = n_rt, .grid_y = 1, .block_x = 128, .split_k = split, .reduce_scale = 1 };
@@ -131,11 +131,20 @@ pub fn Backend(comptime utq: type) type {
         /// Derive Split-K from the layer shape so concurrency cannot change the reduction order.
         pub fn pickSplitK(n: u32, k: u32) u32 {
             if (n < 32 or k < 256) return 1;
+            if (k >= 2048 and n <= 16384) return 8;
             const n_rt = n >> 5;
             const target_ctas: u32 = 256;
             if (n_rt >= target_ctas) return 1;
             const want = (target_ctas + n_rt - 1) / n_rt;
             return @max(@as(u32, 1), @min(@as(u32, 8), @min(want, k >> 7)));
+        }
+
+        /// Batch-invariant MoE Split-K: high split-K for wide-K gate/up, single-pass for narrow-K down.
+        pub fn pickMoeSplitK(n: u32, k: u32, top_k: u32) u32 {
+            if (n < 32 or k < 256) return 1;
+            if (k >= 1024) return @min(@as(u32, 8), k >> 7);
+            if ((n >> 5) * @max(top_k, 1) >= 256) return 1;
+            return pickSplitK(n, k);
         }
 
         /// Validates Split-K decode batch bounds (`1..4`); larger batches must use the batched dense/prefill paths.
@@ -184,9 +193,14 @@ pub fn Backend(comptime utq: type) type {
         }
 
         pub const Kernels = struct {
+            const FastOps = @import("utq_fast.zig").Fast(utq, Backend(utq));
             d: *const Driver,
             mod: Module,
+            fast: FastOps,
             int8_gs64_bf16: Function,
+            int8_gs64_splitk: Function,
+            int8_gs64_splitk_reduce: Function,
+            int8_gs64_tc: Function,
             prep_bf16: Function,
             prep_dense_bf16: Function,
             fill_dense_tiles: Function,
@@ -195,6 +209,10 @@ pub fn Backend(comptime utq: type) type {
             build_expert_tiles: Function,
             round_bf16: Function,
             swiglu: Function,
+            splitk_reduce_swiglu: Function,
+            bf16_gemm_scaled: Function,
+            bf16_gemm_scaled_64: Function,
+            pre_bf16_mixed: Function,
             dec_sk1: [valid_pairs.len]Function,
             dec_sk4: [valid_pairs.len]Function,
             dense_dec1: [valid_pairs.len]Function,
@@ -217,7 +235,11 @@ pub fn Backend(comptime utq: type) type {
                 var out: Kernels = .{
                     .d = d,
                     .mod = mod,
+                    .fast = try FastOps.fromModule(mod),
                     .int8_gs64_bf16 = try mod.function("utq_int8_gs64_bf16"),
+                    .int8_gs64_splitk = try mod.function("utq_int8_gs64_splitk"),
+                    .int8_gs64_splitk_reduce = try mod.function("utq_int8_gs64_splitk_reduce"),
+                    .int8_gs64_tc = try mod.function("utq_int8_gs64_tc_bf16"),
                     .prep_bf16 = try mod.function("utq_prep_bf16_su"),
                     .prep_dense_bf16 = try mod.function("utq_prep_dense_bf16"),
                     .fill_dense_tiles = try mod.function("utq_fill_dense_tiles"),
@@ -226,6 +248,10 @@ pub fn Backend(comptime utq: type) type {
                     .build_expert_tiles = try mod.function("utq_build_expert_tiles"),
                     .round_bf16 = try mod.function("utq_round_bf16"),
                     .swiglu = try mod.function("utq_swiglu_bf16"),
+                    .splitk_reduce_swiglu = try mod.function("utq_splitk_reduce_swiglu_bf16"),
+                    .bf16_gemm_scaled = try mod.function("utq_bf16_gemm_scaled"),
+                    .bf16_gemm_scaled_64 = try mod.function("utq_bf16_gemm_scaled_64"),
+                    .pre_bf16_mixed = try mod.function("utq_pre_bf16_mixed"),
                     .dec_sk1 = undefined,
                     .dec_sk4 = undefined,
                     .dense_dec1 = undefined,
@@ -356,37 +382,124 @@ pub fn Backend(comptime utq: type) type {
                 a.add(e_rate_cb);
                 a.add(e_word_off);
                 try launch_.launch(self.pre_bf16[idx], .{
-                    .grid = .{ .x = n >> 5, .y = n_tiles },
-                    .block = .{ .x = 128 },
+                    .grid = .{ .x = (n + 127) >> 7, .y = n_tiles },
+                    .block = .{ .x = 256 },
                 }, stream, &a);
             }
 
-            pub fn launchInt8Gs64Bf16(self: *const Kernels, stream: Stream, w: u64, scales: u64, x: u64, y: u64, m: u32, n: u32, k: u32) !void {
-                const config = try gs64Config(m, n, k);
+            pub fn launchPrefillBf16Mixed(
+                self: *const Kernels,
+                stream: Stream,
+                words: u64,
+                scales: u64,
+                x_rot_bf16: u64,
+                tiles: u64,
+                y_f32: u64,
+                lut_blob: u64,
+                n: u32,
+                k: u32,
+                n_tiles: u32,
+                e_rate_cb: u64,
+                e_word_off: u64,
+            ) !void {
                 var a: launch_.Args = .{};
-                inline for (.{ w, scales, x, y, m, n, k }) |v| a.add(v);
-                try launch_.launch(self.int8_gs64_bf16, config, stream, &a);
+                inline for (.{ words, scales, x_rot_bf16, tiles, y_f32, lut_blob, @as(i32, @intCast(n)), @as(i32, @intCast(k)), e_rate_cb, e_word_off }) |v| a.add(v);
+                try launch_.launch(self.pre_bf16_mixed, .{
+                    .grid = .{ .x = (n + 127) >> 7, .y = n_tiles },
+                    .block = .{ .x = 256 },
+                }, stream, &a);
+            }
+
+            pub fn launchBf16Gemm(
+                self: *const Kernels,
+                stream: Stream,
+                a_ptr: u64,
+                b_ptr: u64,
+                scales: u64,
+                c_ptr: u64,
+                m: u32,
+                n: u32,
+                k: u32,
+                ldc: u32,
+                col_off: u32,
+            ) !void {
+                const use64 = (m <= 64 or n <= 64);
+                const bm: u32 = if (use64) 64 else 128;
+                const tiles = ((m + bm - 1) / bm) * ((n + 127) / 128);
+                var ga: launch_.Args = .{};
+                inline for (.{ a_ptr, b_ptr, scales, c_ptr, m, n, k, ldc, col_off }) |v| ga.add(v);
+                try launch_.launch(if (use64) self.bf16_gemm_scaled_64 else self.bf16_gemm_scaled, .{
+                    .grid = .{ .x = tiles },
+                    .block = .{ .x = 256 },
+                }, stream, &ga);
+            }
+
+            /// `partial` holds the split-K sums; `partial_bytes` is checked before anything launches.
+            pub fn launchInt8Gs64Bf16(self: *const Kernels, stream: Stream, w: u64, scales: u64, x: u64, y: u64, partial: u64, partial_bytes: usize, m: u32, n: u32, k: u32) !void {
+                const plan = try gs64Plan(m, n, k);
+                if (plan.partial_bytes > partial_bytes) return error.ScratchCapacityExceeded;
+                const split = plan.path == .split;
+                const f = switch (plan.path) {
+                    .decode => self.int8_gs64_bf16,
+                    .split => self.int8_gs64_splitk,
+                    .tile => self.int8_gs64_tc,
+                };
+                var a: launch_.Args = .{};
+                inline for (.{ w, scales, x, if (split) partial else y, m, n, k }) |v| a.add(v);
+                try launch_.launch(f, plan.config, stream, &a);
+                if (!split) return;
+                const cells = m * n;
+                var reduce: launch_.Args = .{};
+                inline for (.{ partial, y, cells, plan.config.grid.z }) |v| reduce.add(v);
+                try launch_.launch(self.int8_gs64_splitk_reduce, .{ .grid = .{ .x = 1 + (cells - 1) / 128 }, .block = .{ .x = 128 } }, stream, &reduce);
             }
 
             pub fn launchDense(self: *const Kernels, stream: Stream, w: DenseWeight, rot: u64, partial: u64, dst: u64, rows: u32) !void {
+                return self.launchDenseWide(stream, w, rot, 0, 0, partial, dst, rows);
+            }
+
+            pub fn launchDenseWide(self: *const Kernels, stream: Stream, w: DenseWeight, rot: u64, deq_w: u64, deq_bytes: usize, partial: u64, dst: u64, rows: u32) !void {
+                return self.launchDenseWideStrided(stream, w, rot, deq_w, deq_bytes, partial, dst, rows, w.n, 0);
+            }
+
+            pub fn launchDenseWideStrided(self: *const Kernels, stream: Stream, w: DenseWeight, rot: u64, deq_w: u64, deq_bytes: usize, partial: u64, dst: u64, rows: u32, ldc: u32, col_off: u32) !void {
                 const i = pairIndex(w.codebook, w.bpw_x2) orelse return error.InvalidRateCodebook;
-                const d = denseDispatch(w.n, w.k, rows);
-                if (d.kernel == .prefill) {
-                    return self.launchPrefillBf16(stream, w.codebook, w.bpw_x2, w.words, w.scales, rot, 0, 0, w.lut_i8, w.n, w.k, d.grid_y, dst, rows, 0, 0);
+                if (rows >= 64 and deq_w != 0 and w.k % 128 == 0 and @as(usize, w.n) * @as(usize, w.k) * 2 <= deq_bytes) {
+                    var da: launch_.Args = .{};
+                    inline for (.{ w.words, @as(u64, 0), w.lut_i8, deq_w, @as(u32, 0), w.n, w.k }) |v| da.add(v);
+                    try launch_.launch(self.deq_bf16[i], .{ .grid = .{ .x = w.k >> 7, .y = w.n >> 5 }, .block = .{ .x = 128 } }, stream, &da);
+                    return self.launchBf16Gemm(stream, rot, deq_w, w.scales, dst, rows, w.n, w.k, ldc, col_off);
                 }
-                var desc: FusedDenseDesc = .{ .num_projs = 1, .total_n_rt = w.n / 32, .k = w.k, .out_stride = w.n };
-                desc.words[0] = w.words;
-                desc.scales[0] = w.scales;
-                desc.orig_n[0] = w.n;
-                desc.rt_end[0] = desc.total_n_rt;
+                if (rows > 16 and col_off == 0 and ldc == w.n) {
+                    return self.launchPrefillBf16(stream, w.codebook, w.bpw_x2, w.words, w.scales, rot, 0, 0, w.lut_i8, w.n, w.k, (rows + 63) / 64, dst, rows, 0, 0);
+                }
+                return self.launchFusedDense(stream, &.{w}, &.{col_off}, ldc, rot, partial, dst, rows);
+            }
+
+            pub fn launchFusedDense(self: *const Kernels, stream: Stream, ws: []const DenseWeight, out_cols: []const u32, out_stride: u32, rot: u64, partial: u64, dst: u64, rows: u32) !void {
+                if (ws.len == 0 or ws.len > 4 or ws.len != out_cols.len or rows == 0 or rows > 16) return error.InvalidUtqShape;
+                const w0 = ws[0];
+                const i = pairIndex(w0.codebook, w0.bpw_x2) orelse return error.InvalidRateCodebook;
+                var desc: FusedDenseDesc = .{ .num_projs = @intCast(ws.len), .total_n_rt = 0, .k = w0.k, .out_stride = out_stride };
+                var total_n: u32 = 0;
+                for (ws, out_cols, 0..) |w, col, p| {
+                    desc.words[p] = w.words;
+                    desc.scales[p] = w.scales;
+                    desc.orig_n[p] = w.n;
+                    desc.col_off[p] = col;
+                    desc.total_n_rt += w.n / 32;
+                    desc.rt_end[p] = desc.total_n_rt;
+                    total_n += w.n;
+                }
+                const d = denseDispatch(total_n, w0.k, rows);
                 const f = if (d.kernel == .dec1) self.dense_dec1[i] else self.dense_tc16[i];
                 var args: launch_.Args = .{};
-                inline for (.{ desc, rot, partial, dst, w.lut_i8, rows, d.split_k }) |v| args.add(v);
+                inline for (.{ desc, rot, partial, dst, w0.lut_i8, rows, d.split_k }) |v| args.add(v);
                 try launch_.launch(f, .{ .grid = .{ .x = d.grid_x, .y = d.grid_y, .z = d.split_k }, .block = .{ .x = d.block_x } }, stream, &args);
                 if (d.split_k == 1) return;
                 var reduce: launch_.Args = .{};
                 inline for (.{ desc, partial, dst, rows, d.split_k, d.reduce_scale }) |v| reduce.add(v);
-                try launch_.launch(self.dense_splitk_reduce, .{ .grid = .{ .x = (w.n + 255) / 256, .y = rows }, .block = .{ .x = 256 } }, stream, &reduce);
+                try launch_.launch(self.dense_splitk_reduce, .{ .grid = .{ .x = (total_n + 255) / 256, .y = rows }, .block = .{ .x = 256 } }, stream, &reduce);
             }
 
             pub fn launchEmbedBf16(
@@ -421,14 +534,36 @@ pub fn Backend(comptime utq: type) type {
     };
 }
 
-pub fn gs64Config(m: u32, n: u32, k: u32) !launch_.Config {
+pub const Gs64Plan = struct {
+    path: enum { decode, split, tile },
+    config: launch_.Config,
+    partial_bytes: usize = 0,
+};
+
+/// Up to 16 rows the path and grouping follow (n, k) alone, so a row's bits do not depend on its batch.
+pub fn gs64Plan(m: u32, n: u32, k: u32) !Gs64Plan {
     if (m == 0 or n == 0 or k == 0 or k % 64 != 0) return error.InvalidAuxShape;
-    const rows: u32 = if (m <= 16) 1 else 4;
-    return .{ .grid = .{ .x = 1 + (n - 1) / 4, .y = @min(65535, 1 + (m - 1) / rows) }, .block = .{ .x = 128 } };
+    if (m > 16) {
+        const rows = 1 + (m - 1) / 64;
+        if (rows > 65535) return error.InvalidAuxShape;
+        return .{ .path = .tile, .config = .{ .grid = .{ .x = 1 + (n - 1) / 64, .y = rows }, .block = .{ .x = 256 } } };
+    }
+    if (n <= 32 and k >= 2048 and k % 256 == 0 and k / 256 <= 65535) {
+        return .{
+            .path = .split,
+            .config = .{ .grid = .{ .x = n, .y = m, .z = k / 256 }, .block = .{ .x = 128 } },
+            .partial_bytes = @as(usize, k / 256) * m * n * @sizeOf(f32),
+        };
+    }
+    if (n > 32 and n <= 512 and k >= 1024) {
+        return .{ .path = .decode, .config = .{ .grid = .{ .x = n, .y = m }, .block = .{ .x = 32 } } };
+    }
+    const units: u32 = if (k <= 512) 16 else 4;
+    return .{ .path = .decode, .config = .{ .grid = .{ .x = 1 + (n - 1) / units, .y = m }, .block = .{ .x = 128 } } };
 }
 
 pub fn gs64Bytes(n: u32, k: u32) !struct { weight: usize, scales: usize } {
-    _ = try gs64Config(1, n, k);
+    _ = try gs64Plan(1, n, k);
     const count = try std.math.mul(usize, n, k);
     return .{ .weight = count, .scales = count / 64 * @sizeOf(f16) };
 }

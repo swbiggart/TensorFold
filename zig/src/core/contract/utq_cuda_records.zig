@@ -20,8 +20,12 @@ const pair_specs = [_]Spec{
     .{ .prefix = "utq_dense_tc_", .suffix = "_b8", .threads = 128 },
     .{ .prefix = "utq_dense_tc_", .suffix = "_b16", .threads = 128 },
     .{ .prefix = "utq_dense_tc_", .suffix = "_b32", .threads = 128 },
-    .{ .prefix = "utq_pre_bf16_", .suffix = "", .threads = 128 },
+    .{ .prefix = "utq_pre_bf16_", .suffix = "", .threads = 256 },
     .{ .prefix = "utq_deq_bf16_", .suffix = "", .threads = 128 },
+    .{ .prefix = "utq_dense_rot1_", .suffix = "_b1", .threads = 128 },
+    .{ .prefix = "utq_dense_rot2_", .suffix = "_b1", .threads = 256 },
+    .{ .prefix = "utq_moe_gu_", .suffix = "_b1", .threads = 128 },
+    .{ .prefix = "utq_moe_down_", .suffix = "_b1", .threads = 128 },
     .{ .prefix = "utq_emb_bf16_", .suffix = "", .threads = 128 },
 };
 
@@ -33,21 +37,54 @@ fn rec(comptime sym: [:0]const u8, threads: u32) R {
     };
 }
 
+fn hcnRec(comptime sym: [:0]const u8, threads: u32) R {
+    return .{
+        .launch = .{ .name = "qwen4_projection " ++ sym, .symbol = sym, .image = "qwen4_projection", .threads = threads },
+        .usage = registry.none,
+        .later_pending = true,
+    };
+}
+
 const common = [_]R{
     rec("utq_prep_bf16_su", 128),
     rec("utq_prep_dense_bf16", 128),
     rec("utq_fill_dense_tiles", 256),
+    rec("utq_bf16_gemm_scaled", 256),
+    rec("utq_bf16_gemm_scaled_64", 256),
+    rec("utq_pre_bf16_mixed", 256),
+    rec("utq_dense_splitk_reduce_swiglu_bf16", 256),
+    rec("utq_bf16_pair_m1", 64),
+    rec("utq_route_ranked", 256),
+    rec("utq_moe_gu_mixed_b1", 128),
+    rec("utq_moe_down_mixed_b1", 128),
     rec("utq_splitk_reduce_f32", 256),
     rec("utq_dense_splitk_reduce_bf16", 256),
     rec("utq_build_expert_tiles", 256),
     rec("utq_swiglu_bf16", 256),
+    rec("utq_splitk_reduce_swiglu_bf16", 256),
     rec("utq_round_bf16", 256),
     rec("utq_qwen4_mix", 128),
     rec("utq_int8_gs64_bf16", 128),
+    rec("utq_int8_gs64_splitk", 128),
+    rec("utq_int8_gs64_splitk_reduce", 128),
+    rec("utq_int8_gs64_tc_bf16", 256),
+};
+
+pub const qwen4_hcn_gs64 = [_]R{
+    hcnRec("tf_qwen4_hcn_downinj_gs64_m1", 256),
+    hcnRec("tf_qwen4_hcn_upmix_gs64_m1", 128),
+    hcnRec("tf_qwen4_hcn_downinj_gs64_m2", 128),
+    hcnRec("tf_qwen4_hcn_upmix_gs64_m2", 128),
+    hcnRec("tf_qwen4_hcn_downinj_gs64_m4", 128),
+    hcnRec("tf_qwen4_hcn_upmix_gs64_m4", 128),
+    hcnRec("tf_qwen4_hcn_downinj_gs64_m8", 128),
+    hcnRec("tf_qwen4_hcn_upmix_gs64_m8", 128),
+    hcnRec("tf_qwen4_hcn_downinj_gs64_m16", 128),
+    hcnRec("tf_qwen4_hcn_upmix_gs64_m16", 128),
 };
 
 const pair_records = blk: {
-    @setEvalBranchQuota(100_000);
+    @setEvalBranchQuota(500_000);
     var out: [pairs.len * pair_specs.len]R = undefined;
     var i: usize = 0;
     for (pairs) |p| {
@@ -62,12 +99,18 @@ const pair_records = blk: {
 
 pub const cuda = common ++ pair_records;
 
-test "UTQ CUDA launch records cover every initial kernel with pending resource usage" {
+test "UTQ CUDA launch records cover every UTQ and HCN gs64 kernel with pending resource usage" {
     const t = std.testing;
-    try t.expectEqual(@as(usize, 160), cuda.len);
+    try t.expectEqual(@as(usize, 232), cuda.len);
+    try t.expectEqual(@as(usize, 10), qwen4_hcn_gs64.len);
     for (cuda) |r| {
         try t.expectEqualStrings("utq", r.launch.image);
         try t.expectEqual(@as(u32, 80), r.launch.min_sm);
+        try t.expect(r.later_pending);
+        for (r.usage) |u| try t.expectEqual(@as(u32, 0), u.regs);
+    }
+    for (qwen4_hcn_gs64) |r| {
+        try t.expectEqualStrings("qwen4_projection", r.launch.image);
         try t.expect(r.later_pending);
         for (r.usage) |u| try t.expectEqual(@as(u32, 0), u.regs);
     }
