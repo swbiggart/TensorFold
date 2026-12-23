@@ -112,6 +112,27 @@ pub fn validateUniqueOwnership(
     }
 }
 
+pub fn hasFeature(cfg: std.json.ObjectMap, name: []const u8) bool {
+    const list = cfg.get("required_features") orelse return false;
+    for (list.array.items) |v| if (std.mem.eql(u8, v.string, name)) return true;
+    return false;
+}
+
+fn checkSet(obj: std.json.ObjectMap, key: []const u8, actual: []const u8) !void {
+    const set = obj.get(key) orelse return error.ManifestShardMismatch;
+    if (set != .array) return error.ManifestShardMismatch;
+    var expected: u16 = 0;
+    var seen: u16 = 0;
+    for (actual) |value| expected |= @as(u16, 1) << @intCast(value);
+    for (set.array.items) |v| {
+        if (v != .integer or v.integer < 0 or v.integer > 12) return error.ManifestShardMismatch;
+        const bit = @as(u16, 1) << @intCast(v.integer);
+        if (seen & bit != 0) return error.ManifestShardMismatch;
+        seen |= bit;
+    }
+    if (expected != seen) return error.ManifestShardMismatch;
+}
+
 /// Reconciles one manifest `tensors[pfx]` entry against its shard header (`shape`, `orig_shape`, kind, rate, alias).
 pub fn validateTensorEntry(
     a: std.mem.Allocator,
@@ -128,15 +149,24 @@ pub fn validateTensorEntry(
     if (kind == .moe and !tt.is_moe) return error.ManifestShardMismatch;
     if ((kind == .dense or kind == .embedding) and tt.is_moe) return error.ManifestShardMismatch;
 
-    const rv = obj.get("bpw_x2") orelse return error.ManifestShardMismatch;
-    if (rv != .integer or rv.integer != tt.bpw_x2) return error.ManifestShardMismatch;
+    const flag = obj.get("per_expert") orelse std.json.Value{ .bool = false };
+    if (flag != .bool or flag.bool != (tt.per_expert != null)) return error.ManifestShardMismatch;
+    if (tt.per_expert) |rates| {
+        if (kind != .moe or !obj.contains("shape") or obj.contains("bpw_x2") or obj.contains("codebook_id"))
+            return error.ManifestShardMismatch;
+        try checkSet(obj, "bpw_x2_set", rates.bpw_x2);
+        try checkSet(obj, "codebook_id_set", std.mem.sliceAsBytes(rates.codebook));
+    } else {
+        if (obj.contains("bpw_x2_set") or obj.contains("codebook_id_set")) return error.ManifestShardMismatch;
+        const rv = obj.get("bpw_x2") orelse return error.ManifestShardMismatch;
+        if (rv != .integer or rv.integer != tt.bpw_x2) return error.ManifestShardMismatch;
 
-    const cv = obj.get("codebook_id") orelse return error.ManifestShardMismatch;
-    if (cv != .integer) return error.ManifestShardMismatch;
-    const cfg_cb = luts.CodebookId.fromInt(cv.integer) orelse return error.ManifestShardMismatch;
-    if (!luts.validRateCodebook(tt.bpw_x2, cfg_cb)) return error.ManifestShardMismatch;
-    if (tt.codebook) |scb| if (scb != cfg_cb) return error.ManifestShardMismatch;
-
+        const cv = obj.get("codebook_id") orelse return error.ManifestShardMismatch;
+        if (cv != .integer) return error.ManifestShardMismatch;
+        const cfg_cb = luts.CodebookId.fromInt(cv.integer) orelse return error.ManifestShardMismatch;
+        if (!luts.validRateCodebook(tt.bpw_x2, cfg_cb)) return error.ManifestShardMismatch;
+        if (tt.codebook) |scb| if (scb != cfg_cb) return error.ManifestShardMismatch;
+    }
     const exp_rank: usize = if (tt.is_moe) 3 else 2;
     const n_rows = tt.n_rt * fmt.tile_rows;
     const k_cols = tt.n_cb * fmt.tile_cols;

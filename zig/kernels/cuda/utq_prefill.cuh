@@ -19,7 +19,9 @@ __device__ __forceinline__ void utq_prefill_bf16_tc_impl(
     int N,
     int K,
     __nv_bfloat16* __restrict__ dense,
-    unsigned rows) {
+    unsigned rows,
+    const uint8_t* __restrict__ e_rate_cb,
+    const uint64_t* __restrict__ e_word_off) {
     constexpr uint32_t nwords = 4u * BPW_X2;
     constexpr int LD_BF16 = 136;
 
@@ -31,6 +33,8 @@ __device__ __forceinline__ void utq_prefill_bf16_tc_impl(
     const UtqExpertTile et = tiles ? tiles[blockIdx.y]
         : UtqExpertTile{0, start, rows - start < 32 ? rows - start : 32, 0};
     if (et.m_cnt == 0u) return;
+    constexpr uint8_t expected = static_cast<uint8_t>((CB_ID << 4) | BPW_X2);
+    if (e_rate_cb && e_rate_cb[et.expert] != expected) return;
 
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
@@ -45,7 +49,9 @@ __device__ __forceinline__ void utq_prefill_bf16_tc_impl(
     const int n_rt = N >> 5;
     const int n_cb = K >> 3;
     const int n_b128 = K >> 7;
-    const uint32_t* w_base = words_all + (static_cast<size_t>(et.expert) * n_rt + rt) * static_cast<size_t>(n_cb) * nwords;
+    const uint32_t* w_base = e_rate_cb
+        ? words_all + e_word_off[et.expert] + static_cast<size_t>(rt) * n_cb * nwords
+        : words_all + (static_cast<size_t>(et.expert) * n_rt + rt) * static_cast<size_t>(n_cb) * nwords;
 
     const int wm = warp >> 1;
     const int wn = warp & 1;

@@ -18,6 +18,7 @@ pub const Reader = struct {
     ngram_k: u8 = 8,
     /// The checkpoint maps a tensor on its first `get` and no shard whole (`lazyMaps`); row lookups read, not map.
     lazy: bool = false,
+    utq_embedding: ?@import("input_embedding.zig").Trellis = null,
 
     /// TF_QWEN4_LAZY_MAPS: 1 maps tensors one at a time; unset or blank is 0, except on iOS, where it is 1.
     pub fn lazyMaps() !bool {
@@ -67,6 +68,13 @@ pub const Reader = struct {
         var out: Reader = .{ .a = a, .checkpoint = ck, .header = header, .namespace = ns, .stats = stats, .ngram_k = ngram_k, .lazy = lazy };
         transferred = true;
         errdefer out.close();
+        if (c.quant.mode == .utq) {
+            var cp = try @import("utq_serve.zig").openPlan(a, io, dir, c);
+            defer cp.deinit();
+            if (cp.getTrellis("embed_tokens")) |t| {
+                out.utq_embedding = try @import("input_embedding.zig").Trellis.open(&out, t);
+            }
+        }
         try out.constants(c, p);
         if (lazy) out.checkpoint.unmapLazy(0); // the constants were checked by value: an open reader has nothing mapped
         return out;
@@ -200,10 +208,12 @@ pub fn namespace(header: st.Header, p: *cfg.Problem) !weights.Namespace {
     var result: ?weights.Namespace = null;
     var name: [128]u8 = undefined;
     for (std.enums.values(weights.Namespace)) |ns| {
-        const key = try std.fmt.bufPrint(&name, "{s}embed_tokens.weight", .{ns.prefix()});
-        if (!header.contains(key)) continue;
-        if (result != null) return p.reject("embed_tokens.weight namespace");
-        result = ns;
+        for ([_][]const u8{ "weight", "trellis" }) |suffix| {
+            const key = try std.fmt.bufPrint(&name, "{s}embed_tokens.{s}", .{ ns.prefix(), suffix });
+            if (!header.contains(key)) continue;
+            if (result != null) return p.reject("ambiguous embed_tokens namespace");
+            result = ns;
+        }
     }
-    return result orelse p.reject("embed_tokens.weight");
+    return result orelse p.reject("embed_tokens");
 }

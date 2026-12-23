@@ -65,12 +65,7 @@ pub fn Backend(comptime utq: type) type {
 
         /// Maps a legal `(cb, bpw_x2)` pair to its dense slot index `0..14`, or null if illegal.
         pub fn pairIndex(cb: CodebookId, bpw_x2: u8) ?usize {
-            if (!utq.luts.validRateCodebook(bpw_x2, cb)) return null;
-            return switch (cb) {
-                .gauss128_i8 => @as(usize, bpw_x2 - 3),
-                .gauss512_i8 => 5 + @as(usize, bpw_x2 - 8),
-                .gauss1024_i8 => 10 + @as(usize, bpw_x2 - 8),
-            };
+            return utq.plan.pairBit(cb, bpw_x2) orelse return null;
         }
 
         pub const DenseWeight = struct {
@@ -85,6 +80,9 @@ pub fn Backend(comptime utq: type) type {
             bpw_x2: u8,
             codebook: CodebookId,
 
+            e_rate_cb: u64 = 0,
+            e_word_off: u64 = 0,
+            pair_mask: u32 = 0,
             num_experts: u32,
             signs_shared: bool,
         };
@@ -298,6 +296,8 @@ pub fn Backend(comptime utq: type) type {
                 n_groups: u32,
                 b_actual: u32,
                 split_k: u32,
+                e_rate_cb: u64,
+                e_word_off: u64,
             ) !void {
                 const idx = pairIndex(cb, bpw_x2) orelse return error.InvalidRateCodebook;
                 try validateDecodeSkBatch(b_actual);
@@ -313,6 +313,8 @@ pub fn Backend(comptime utq: type) type {
                 a.add(@as(i32, @intCast(n_groups)));
                 a.add(@as(i32, @intCast(b_actual)));
                 a.add(@as(i32, @intCast(split_k)));
+                a.add(e_rate_cb);
+                a.add(e_word_off);
                 const f = if (b_actual <= 1) self.dec_sk1[idx] else self.dec_sk4[idx];
                 try launch_.launch(f, .{
                     .grid = .{ .x = n >> 5, .y = n_groups, .z = @max(split_k, 1) },
@@ -336,6 +338,8 @@ pub fn Backend(comptime utq: type) type {
                 n_tiles: u32,
                 dense: u64,
                 rows: u32,
+                e_rate_cb: u64,
+                e_word_off: u64,
             ) !void {
                 const idx = pairIndex(cb, bpw_x2) orelse return error.InvalidRateCodebook;
                 var a: launch_.Args = .{};
@@ -349,6 +353,8 @@ pub fn Backend(comptime utq: type) type {
                 a.add(@as(i32, @intCast(k)));
                 a.add(dense);
                 a.add(rows);
+                a.add(e_rate_cb);
+                a.add(e_word_off);
                 try launch_.launch(self.pre_bf16[idx], .{
                     .grid = .{ .x = n >> 5, .y = n_tiles },
                     .block = .{ .x = 128 },
@@ -366,7 +372,7 @@ pub fn Backend(comptime utq: type) type {
                 const i = pairIndex(w.codebook, w.bpw_x2) orelse return error.InvalidRateCodebook;
                 const d = denseDispatch(w.n, w.k, rows);
                 if (d.kernel == .prefill) {
-                    return self.launchPrefillBf16(stream, w.codebook, w.bpw_x2, w.words, w.scales, rot, 0, 0, w.lut_i8, w.n, w.k, d.grid_y, dst, rows);
+                    return self.launchPrefillBf16(stream, w.codebook, w.bpw_x2, w.words, w.scales, rot, 0, 0, w.lut_i8, w.n, w.k, d.grid_y, dst, rows, 0, 0);
                 }
                 var desc: FusedDenseDesc = .{ .num_projs = 1, .total_n_rt = w.n / 32, .k = w.k, .out_stride = w.n };
                 desc.words[0] = w.words;

@@ -37,12 +37,20 @@ fn expert(comptime C: type, u: anytype, stream: C.Stream, w: anytype, g: Group, 
         inline for (.{ src, w.signs, g.ids, u.x_rot.ptr, w.k, slots, @as(u32, @intFromBool(w.signs_shared)), token_map, top }) |v| prep.add(v);
         try C.launch.launch(u.kernels.prep_bf16, .{ .grid = .{ .x = w.k / 128, .y = (slots + 3) / 4 }, .block = .{ .x = 128 } }, stream, &prep);
     }
-    if (g.count != 0) {
-        return u.kernels.launchPrefillBf16(stream, w.codebook, w.bpw_x2, w.words, w.scales, u.x_rot.ptr, g.tiles, dst, w.lut_i8, w.n, w.k, g.count, 0, 0);
-    }
-    const split = uc.pickSplitK(w.n, w.k);
+    const split = if (g.count == 0) uc.pickSplitK(w.n, w.k) else 1;
     const out = if (split > 1) u.partial.ptr else dst;
-    try u.kernels.launchDecodeSk(stream, w.codebook, w.bpw_x2, w.words, w.scales, u.x_rot.ptr, g.ids, out, w.lut_i8, w.n, w.k, slots, 1, split);
+    const lut_base = w.lut_i8 - w.codebook.offset();
+    var mask = w.pair_mask;
+    while (mask != 0) : (mask &= mask - 1) {
+        const pair = uc.valid_pairs[@ctz(mask)];
+        const lut = lut_base + pair.cb.offset();
+        if (g.count != 0) {
+            try u.kernels.launchPrefillBf16(stream, pair.cb, pair.bpw_x2, w.words, w.scales, u.x_rot.ptr, g.tiles, dst, lut, w.n, w.k, g.count, 0, 0, w.e_rate_cb, w.e_word_off);
+        } else {
+            try u.kernels.launchDecodeSk(stream, pair.cb, pair.bpw_x2, w.words, w.scales, u.x_rot.ptr, g.ids, out, lut, w.n, w.k, slots, 1, split, w.e_rate_cb, w.e_word_off);
+        }
+    }
+    // Each slot has exactly one matching pair. Reduce the shared partials once after all pairs.
     if (split > 1) {
         var args: C.Args = .{};
         inline for (.{ out, w.scales, g.ids, dst, w.n, slots, @as(u32, 1), split }) |v| args.add(v);

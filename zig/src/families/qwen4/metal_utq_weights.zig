@@ -4,6 +4,13 @@ const std = @import("std");
 const cfg = @import("config.zig");
 const metal_experts = @import("metal_experts.zig");
 
+/// Rejects unsupported per-expert routed plans before allocating any Metal shard buffers or pipelines.
+pub fn validatePlan(comptime utq: type, cp: *const utq.plan.CheckpointPlan, p: *cfg.Problem) !void {
+    for (cp.trellis.values()) |e| {
+        if (e.rate == .per_expert) return p.reject("UTQ per-expert rates are not supported on Metal");
+    }
+}
+
 /// Loaded UTQ weights of one Qwen4 session over the clean-room launchers in `U` (`core.utq_metal`).
 pub fn Weights(comptime M: type, comptime U: type, comptime utq: type) type {
     return struct {
@@ -39,6 +46,7 @@ pub fn Weights(comptime M: type, comptime U: type, comptime utq: type) type {
             try @import("moe_quant.zig").geometry(c);
             var cp = utq.plan.buildCheckpointPlan(a, io, dir, .{ .strict_utq = false }) catch return p.reject("UTQ checkpoint plan failed");
             defer cp.deinit();
+            try validatePlan(utq, &cp, p);
             var store = try Store.init(a, device);
             errdefer store.deinit();
             try store.loadPlan(io, device, dir, &cp);
@@ -50,7 +58,7 @@ pub fn Weights(comptime M: type, comptime U: type, comptime utq: type) type {
             while (it.next()) |w| {
                 if (w.experts > 1) continue;
                 k_max = @max(k_max, w.n_cb * utq.format.tile_cols);
-                try codes.append(a, codeOf(w.*));
+                try codes.append(a, codeOf(w.*) catch return p.reject("UTQ per-expert rates are not supported on Metal"));
             }
             var dense = try Dense.load(a, device, codes.items);
             errdefer dense.deinit();
@@ -111,9 +119,10 @@ pub fn Weights(comptime M: type, comptime U: type, comptime utq: type) type {
             s.* = undefined;
         }
 
-        fn codeOf(w: Store.Weight) U.dense.Code {
+        fn codeOf(w: Store.Weight) !U.dense.Code {
             return switch (w.rate) {
                 .uniform => |u| .{ .bpw_x2 = u.bpw_x2, .cb = u.codebook },
+                .per_expert => error.UnsupportedPerExpertRate,
             };
         }
 
@@ -135,7 +144,8 @@ pub fn Weights(comptime M: type, comptime U: type, comptime utq: type) type {
                     if (store.get(try std.fmt.bufPrint(&buf, "{s}layers.{d}.mlp.shared_expert.{s}", .{ prefix, i, part }))) |w| break w;
                 } else return null;
                 if (w.experts > 1 or w.eff_n != rows) return null;
-                e.* = .{ .words = ref(w.words), .scales = ref(w.scales), .signs = ref(w.signs), .code = codeOf(w) };
+                const code = codeOf(w) catch return null;
+                e.* = .{ .words = ref(w.words), .scales = ref(w.scales), .signs = ref(w.signs), .code = code };
             }
             return if (sameSigns(out[0].signs, out[1].signs, c.hidden)) .{ .gate = out[0], .up = out[1], .down = out[2] } else null;
         }
@@ -150,7 +160,8 @@ pub fn Weights(comptime M: type, comptime U: type, comptime utq: type) type {
             } else return p.reject(try std.fmt.bufPrint(&buf, "layers.{d}.mlp.experts.{s}", .{ layer, part }));
             if (w.experts != experts or w.eff_n != n or w.eff_k != k) return p.reject("UTQ routed expert shape");
             if (w.signs_per_expert) return p.reject("UTQ routed experts need one shared sign vector");
-            return .{ .words = ref(w.words), .scales = ref(w.scales), .signs = ref(w.signs), .code = codeOf(w) };
+            const code = codeOf(w) catch return p.reject("UTQ per-expert rates are not supported on Metal");
+            return .{ .words = ref(w.words), .scales = ref(w.scales), .signs = ref(w.signs), .code = code };
         }
 
         fn sameSigns(x: Ref, y: Ref, k: usize) bool {
@@ -162,7 +173,7 @@ pub fn Weights(comptime M: type, comptime U: type, comptime utq: type) type {
         pub fn matrix(s: *const Self, name: []const u8, n: usize, k: usize) !Dense.Matrix {
             const w = s.store.get(name) orelse return error.MissingUtqTensor;
             if (w.experts > 1 or w.eff_n != n or w.eff_k != k) return error.Qwen4ProjectionShape;
-            return .{ .words = ref(w.words), .scales = ref(w.scales), .signs = ref(w.signs), .code = codeOf(w), .n_rt = w.n_rt, .n_cb = w.n_cb, .eff_n = w.eff_n, .eff_k = w.eff_k };
+            return .{ .words = ref(w.words), .scales = ref(w.scales), .signs = ref(w.signs), .code = try codeOf(w), .n_rt = w.n_rt, .n_cb = w.n_cb, .eff_n = w.eff_n, .eff_k = w.eff_k };
         }
     };
 }

@@ -365,6 +365,7 @@ pub fn Placed(comptime B: type) type {
                 if (self.reader.stats.packed_ple == .exl3 or self.reader.stats.packed_ple == .utq_nf4_gs64) return null;
                 return (try self.packedRow(name, id, len, &.{})).row;
             }
+            if (self.reader.utq_embedding != null and std.mem.endsWith(u8, name, ".embed_tokens")) return null;
             const w = try self.tensor(name, "weight");
             if (w.rank != 2 or id >= w.shape[0] or w.shape[1] != len) return null;
             const size: usize = switch ((try self.c.quant.of(name, problem)).format) {
@@ -413,6 +414,9 @@ pub fn Placed(comptime B: type) type {
         }
         /// The checkpoint's row is a lookup, not a projection: only the selected row is decoded and staged.
         pub fn lookup(self: *Self, name: []const u8, id: usize, out: []u16, problem: *cfg.Problem) !void {
+            if (self.reader.utq_embedding) |table| {
+                if (std.mem.endsWith(u8, name, ".embed_tokens")) return table.lookup(id, out);
+            }
             // A lazy row is read into scratch: at most two bytes a value, on the heap past the stack's share.
             var small: [8192]u8 = undefined;
             const heap = if (self.reader.lazy and out.len * 2 > small.len) try self.a.alloc(u8, out.len * 2) else null;
