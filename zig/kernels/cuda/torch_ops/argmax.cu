@@ -93,6 +93,49 @@ extern "C" __global__ __launch_bounds__(1024) void tf_argmax_rows_i32_kernel(
     if (threadIdx.x == 0) ids[row] = int32_t(column);
 }
 
+extern "C" __global__ __launch_bounds__(256) void tf_argmax_bf16_part(
+        const void* input, TFMaxCandidate* parts, int64_t vocab) {
+    TFMaxCandidate cand = tf_max_empty();
+    const int64_t n_blocks = int64_t(gridDim.x), bid = int64_t(blockIdx.x);
+    const int64_t vec_n = vocab >> 3;
+    const int64_t per = (vec_n + n_blocks - 1) / n_blocks;
+    const int64_t v0 = bid * per, v1 = (v0 + per < vec_n) ? (v0 + per) : vec_n;
+    const uint4* vecs = static_cast<const uint4*>(input);
+    for (int64_t v = v0 + int64_t(threadIdx.x); v < v1; v += 256) {
+        cand = tf_max_bf16x8(cand, __ldg(vecs + v), uint64_t(v) * 8u);
+    }
+    if (bid == n_blocks - 1) {
+        const uint16_t* half = static_cast<const uint16_t*>(input);
+        for (int64_t c = (vec_n << 3) + int64_t(threadIdx.x); c < vocab; c += 256)
+            cand = tf_max_pick(cand, tf_max_bits(uint32_t(half[c]) << 16, uint64_t(c)));
+    }
+    cand = tf_max_warp(cand);
+    __shared__ TFMaxCandidate sh[8];
+    const int lane = int(threadIdx.x) & 31, warp = int(threadIdx.x) >> 5;
+    if (lane == 0) sh[warp] = cand;
+    __syncthreads();
+    if (warp == 0) {
+        cand = lane < 8 ? sh[lane] : tf_max_empty();
+        cand = tf_max_warp(cand);
+        if (lane == 0) parts[bid] = cand;
+    }
+}
+
+extern "C" __global__ __launch_bounds__(128) void tf_argmax_bf16_final(
+        const TFMaxCandidate* parts, int32_t count, int32_t* ids) {
+    TFMaxCandidate cand = int(threadIdx.x) < count ? parts[threadIdx.x] : tf_max_empty();
+    cand = tf_max_warp(cand);
+    __shared__ TFMaxCandidate sh[4];
+    const int lane = int(threadIdx.x) & 31, warp = int(threadIdx.x) >> 5;
+    if (lane == 0) sh[warp] = cand;
+    __syncthreads();
+    if (warp == 0) {
+        cand = lane < 4 ? sh[lane] : tf_max_empty();
+        cand = tf_max_warp(cand);
+        if (lane == 0) ids[0] = int32_t(cand.column);
+    }
+}
+
 extern "C" int tf_argmax_rows(const void* input, int64_t* ids, int64_t rows, int64_t vocab,
                                int64_t stride, int32_t dtype, cudaStream_t stream) {
     if (!tf_argmax_dimensions(rows, vocab, stride, dtype)) return int(cudaErrorInvalidValue);

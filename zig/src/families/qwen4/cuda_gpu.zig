@@ -208,28 +208,19 @@ pub fn WithMtpProbe(comptime C: type, comptime Probe: type) type {
         }
         pub fn expertsForward(g: *Self, layer: usize, x: Tensor, logits: Tensor, shared_gate: Tensor, shared: Tensor, picks: Tensor, weights: Tensor, acts: Tensor, expert_out: Tensor, y: Tensor) !void {
             if (UtqWeights != void) if (g.utq) |*u| return u.routedExperts(g.backend.stream, layer, x, logits, shared_gate, shared, picks, weights, y);
-            if (Fitq != void) if (g.fitq) |*v|
-                return v.forward(g, layer, x, logits, shared_gate, shared, picks, weights, expert_out, y);
-            if (Exl3 != void) if (g.exl3) |*v|
-                return v.forward(g.backend.stream, layer, x, logits, shared_gate, shared, picks, weights, y);
-            if (SafetensorsMoe != void) if (g.safetensors_moe) |*v|
-                return v.forward(g, layer, x, logits, shared_gate, shared, picks, weights, acts, expert_out, y);
-            if (Exlr8 != void) if (g.exlr8) |*v|
-                return v.forward(g, layer, x, logits, shared_gate, shared, picks, weights, acts, expert_out, y);
-            if (Tfp6 != void) if (g.tfp6) |*v|
-                return v.forward(g, layer, x, logits, shared_gate, shared, picks, weights, acts, expert_out, y);
+            if (Fitq != void) if (g.fitq) |*v| return v.forward(g, layer, x, logits, shared_gate, shared, picks, weights, expert_out, y);
+            if (Exl3 != void) if (g.exl3) |*v| return v.forward(g.backend.stream, layer, x, logits, shared_gate, shared, picks, weights, y);
+            if (SafetensorsMoe != void) if (g.safetensors_moe) |*v| return v.forward(g, layer, x, logits, shared_gate, shared, picks, weights, acts, expert_out, y);
+            if (Exlr8 != void) if (g.exlr8) |*v| return v.forward(g, layer, x, logits, shared_gate, shared, picks, weights, acts, expert_out, y);
+            if (Tfp6 != void) if (g.tfp6) |*v| return v.forward(g, layer, x, logits, shared_gate, shared, picks, weights, acts, expert_out, y);
             if (Routed == void) return error.Qwen4RoutedLayer;
             try g.experts.?.forward(g, layer, x, logits, shared_gate, shared, picks, weights, acts, expert_out, y);
         }
         fn drop(g: *Self) void {
             g.backend.checkHealthy() catch @panic("CUDA completion unproved; owner retained");
-            if (Exlr8 != void) if (g.exlr8) |*e| e.deinit();
-            if (Routed != void) if (g.experts) |*e| e.deinit();
-            if (Tfp6 != void) if (g.tfp6) |*e| e.deinit();
-            if (SafetensorsMoe != void) if (g.safetensors_moe) |*e| e.deinit();
-            if (Exl3 != void) if (g.exl3) |*e| e.deinit();
-            if (UtqWeights != void) if (g.utq) |*u| u.deinit();
-            if (Fitq != void) if (g.fitq) |*e| e.deinit();
+            inline for (.{ "exlr8", "experts", "tfp6", "safetensors_moe", "exl3", "utq", "fitq" }) |f| {
+                if (@FieldType(Self, f) != void) if (@field(g, f)) |*e| e.deinit();
+            }
             if (DecodeGraph != void) if (g.decode_graph) |*dg| dg.deinit();
             g.hc_opt.deinit();
             if (Norms != void) if (g.norms) |*n| n.unload();
@@ -440,35 +431,35 @@ pub fn WithMtpProbe(comptime C: type, comptime Probe: type) type {
             try g.norms.?.rms(g.backend.stream, try x.buffer.at(x.offset), .bf16, n.buffer.ptr, try y.buffer.at(y.offset), .bf16, x.rows, x.width, eps);
         }
         pub fn hcActivation(g: *Self, x: Tensor, y: Tensor, streams: usize, injection: bool) !void {
+            if (try HcOpt.launchWideAct(g, x, y, streams, injection)) return;
             var from: usize = 0;
             while (from < x.rows) : (from += 128) {
-                const chunk = @min(@as(usize, 128), x.rows - from);
-                const xs, const ys = .{ try x.subRows(from, chunk), try y.subRows(from, chunk) };
-                try g.activation.?.encode(g.backend.stream, .{ .rows = @intCast(chunk), .cols = @intCast(x.width), .streams = @intCast(streams), .injection = @intFromBool(injection) }, try view(Activation.View, &xs), try view(Activation.View, &ys));
+                const n = @min(@as(usize, 128), x.rows - from);
+                try g.activation.?.encode(g.backend.stream, .{ .rows = @intCast(n), .cols = @intCast(x.width), .streams = @intCast(streams), .injection = @intFromBool(injection) }, try view(Activation.View, &try x.subRows(from, n)), try view(Activation.View, &try y.subRows(from, n)));
             }
         }
         pub fn hcMix(g: *Self, up: Tensor, x: Tensor, y: Tensor, sums: Tensor) !void {
+            if (try HcOpt.launchWideMix(g, up, x, y, sums)) return;
             var from: usize = 0;
             while (from < x.rows) : (from += 128) {
-                const chunk = @min(@as(usize, 128), x.rows - from);
-                const us, const xs, const ys, const ss = .{ try up.subRows(from, chunk), try x.subRows(from, chunk), try y.subRows(from, chunk), try sums.subRows(from, chunk) };
-                try g.hc.?.encode(g.backend.stream, .mix, .{ .rows = chunk }, &.{ try view(Hc.View, &us), try view(Hc.View, &xs), try view(Hc.View, &ys), try view(Hc.View, &ss) });
+                const n = @min(@as(usize, 128), x.rows - from);
+                try g.hc.?.encode(g.backend.stream, .mix, .{ .rows = n }, &.{ try view(Hc.View, &try up.subRows(from, n)), try view(Hc.View, &try x.subRows(from, n)), try view(Hc.View, &try y.subRows(from, n)), try view(Hc.View, &try sums.subRows(from, n)) });
             }
         }
         pub fn writeback(g: *Self, x: Tensor, branch: Tensor, injection: Tensor, y: Tensor) !void {
+            if (try HcOpt.launchWidePointwise(g, x, branch, try injection.buffer.at(injection.offset), y, g.c.hidden, g.c.streams, 0, 0, 0)) return;
             var from: usize = 0;
             while (from < x.rows) : (from += 128) {
-                const chunk = @min(@as(usize, 128), x.rows - from);
-                const xs, const bs, const is, const ys = .{ try x.subRows(from, chunk), try branch.subRows(from, chunk), try injection.subRows(from, chunk), try y.subRows(from, chunk) };
-                try g.pointwise.?.encode(g.backend.stream, .{ .rows = @intCast(chunk), .hidden = @intCast(g.c.hidden), .streams = @intCast(g.c.streams), .op = .branch, .round_mid = g.rounding }, .{ try view(Pointwise.View, &xs), try view(Pointwise.View, &bs), try view(Pointwise.View, &is), try view(Pointwise.View, &ys) });
+                const n = @min(@as(usize, 128), x.rows - from);
+                try g.pointwise.?.encode(g.backend.stream, .{ .rows = @intCast(n), .hidden = @intCast(g.c.hidden), .streams = @intCast(g.c.streams), .op = .branch, .round_mid = g.rounding }, .{ try view(Pointwise.View, &try x.subRows(from, n)), try view(Pointwise.View, &try branch.subRows(from, n)), try view(Pointwise.View, &try injection.subRows(from, n)), try view(Pointwise.View, &try y.subRows(from, n)) });
             }
         }
         pub fn swiglu(g: *Self, gate: Tensor, up: Tensor, y: Tensor) !void {
+            if (try HcOpt.launchWideSwiglu(g, gate, up, y)) return;
             var from: usize = 0;
             while (from < gate.rows) : (from += 128) {
-                const chunk = @min(@as(usize, 128), gate.rows - from);
-                const gs, const us, const ys = .{ try gate.subRows(from, chunk), try up.subRows(from, chunk), try y.subRows(from, chunk) };
-                try g.hc.?.encode(g.backend.stream, .act, .{ .rows = chunk, .width = gate.width }, &.{ try view(Hc.View, &gs), try view(Hc.View, &us), try view(Hc.View, &ys) });
+                const n = @min(@as(usize, 128), gate.rows - from);
+                try g.hc.?.encode(g.backend.stream, .act, .{ .rows = n, .width = gate.width }, &.{ try view(Hc.View, &try gate.subRows(from, n)), try view(Hc.View, &try up.subRows(from, n)), try view(Hc.View, &try y.subRows(from, n)) });
             }
         }
         pub fn range(g: *Self, b: C.DeviceBuffer, offset: usize, len: usize) !core.weight_only.Range {
@@ -494,27 +485,29 @@ pub fn WithMtpProbe(comptime C: type, comptime Probe: type) type {
             const c = try g.range(prior.buffer, prior.offset, z.conv_state);
             const plan = gdn.savePlan(p, z, d, x, c) orelse return gdn.saveConvCols(C, g.copy_cols, g.backend, p, dest, projection, prior);
             var args: C.Args = .{};
-            args.add(@as(u64, @intCast(d.address)));
-            args.add(@as(u64, @intCast(x.address)));
-            args.add(@as(u64, @intCast(c.address)));
-            args.add(plan.stride);
-            args.add(plan.input_stride);
-            args.add(plan.width);
+            inline for (.{ @as(u64, @intCast(d.address)), @as(u64, @intCast(x.address)), @as(u64, @intCast(c.address)), plan.stride, plan.input_stride, plan.width }) |v| args.add(v);
             try C.launch.launch(f, .{ .grid = .{ .x = @intCast(p.rows) }, .block = .{ .x = 1024 } }, g.backend.stream, &args);
         }
         pub fn delta(g: *Self, w: Model.Linear, state: anytype, layer: usize, x: Tensor, y: Tensor, sums: Tensor) !void {
+            return g.deltaStrip(w, state, layer, x, y, sums, null);
+        }
+        pub fn deltaStrip(g: *Self, w: Model.Linear, state: anytype, layer: usize, x: Tensor, y: Tensor, sums: Tensor, strip: ?Tensor) !void {
             const l = state.layout.layers[layer];
             const cs = try state.current(l.conv);
             const input = try state.current(l.recurrent);
             const out = try state.rowSpan(l.recurrent);
             const last_only = g.last_state_only and x.rows > 1;
             const p: @import("cuda_gdn.zig").Params = .{ .rows = x.rows, .keys = g.c.key_heads, .values = g.c.value_heads, .eps = g.c.eps, .gate = if (g.c.gate == .silu) .silu else .sigmoid, .row_stride = if (last_only) 0 else state.layout.state_bytes, .weight_flags = @import("cuda_gdn.zig").weightFlags(w.conv_bf16, w.norm.mid_bf16) };
-            try g.gdn.?.encodeLastOnly(g.backend.stream, p, .{
+            const ranges: [10]@import("core").weight_only.Range = .{
                 try g.range(x.buffer, x.offset, try x.bytes()),          try g.range(cs.buffer, cs.offset, cs.len),    try g.range(w.conv, 0, w.conv.len),               try g.range(input.buffer, input.offset, input.len),
                 try g.range(w.alog, 0, w.alog.len),                      try g.range(w.dt, 0, w.dt.len),               try g.range(w.norm.buffer, 0, w.norm.buffer.len), try g.range(y.buffer, y.offset, try y.bytes()),
                 try g.range(sums.buffer, sums.offset, try sums.bytes()), try g.range(out.buffer, out.offset, out.len),
-            }, last_only);
-            if (last_only) try @import("cuda_gdn.zig").saveConvMode(g.backend, p, try state.rowSpan(l.conv), .{ .buffer = x.buffer, .offset = x.offset, .len = try x.bytes() }, cs, last_only) else try g.saveConv(p, try state.rowSpan(l.conv), .{ .buffer = x.buffer, .offset = x.offset, .len = try x.bytes() }, cs);
+            };
+            const cdest = try state.rowSpan(l.conv);
+            if (!last_only and x.rows == 1 and try g.gdn.?.encodeM1Save(g.backend.stream, p, ranges, try g.range(cdest.buffer, cdest.offset, cdest.len))) {} else {
+                try g.gdn.?.encodeStrip(g.backend.stream, p, ranges, last_only, if (strip) |s| try g.range(s.buffer, s.offset, try s.bytes()) else null);
+                if (last_only) try @import("cuda_gdn.zig").saveConvMode(g.backend, p, cdest, .{ .buffer = x.buffer, .offset = x.offset, .len = try x.bytes() }, cs, last_only) else try g.saveConv(p, cdest, .{ .buffer = x.buffer, .offset = x.offset, .len = try x.bytes() }, cs);
+            }
             if (g.trace != null) for (0..x.rows) |r| {
                 const conv = try state.row(r, l.conv);
                 const recurrent = try state.row(r, l.recurrent);
@@ -571,6 +564,7 @@ pub fn WithMtpProbe(comptime C: type, comptime Probe: type) type {
             const y = output orelse return;
             if (g.trace != null) try @import("cuda_attention.zig").traceIndexed(g, layer, geometry, p, z, state.base_pos, x.rows, y.width, views);
             const attn_out: Tensor = .{ .buffer = views[20].buffer.*, .offset = views[20].offset, .rows = x.rows, .width = y.width, .kind = .bf16 };
+            if (try HcOpt.launchWidePointwise(g, attn_out, x, w.qn.buffer.ptr, y, y.width, 1, 1, x.width, 256)) return;
             var from: usize = 0;
             while (from < x.rows) : (from += 128) {
                 const chunk = @min(@as(usize, 128), x.rows - from);

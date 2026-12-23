@@ -16,6 +16,8 @@ pub fn Drawer(comptime C: type, comptime L: type, comptime B: type) type {
         buffers: usize = 0,
         draws: C.sample.Draws = undefined,
         greedy: C.Function = undefined,
+        greedy_part: ?C.Function = null,
+        greedy_final: ?C.Function = null,
         mask: C.Function = undefined,
         pub fn bytes(vocab: usize, rows: usize, streams: usize) !usize {
             if (vocab == 0 or rows == 0 or rows > 128 or streams == 0 or streams > 128 or rows > std.math.maxInt(i32) / vocab) return error.Qwen4DrawShape;
@@ -35,6 +37,12 @@ pub fn Drawer(comptime C: type, comptime L: type, comptime B: type) type {
             if (out.draws.draw_rows_fn == null) return error.Qwen4DrawRowsMissing;
             out.mask = try out.sample.function("tf_grammar_mask");
             out.greedy = try out.argmax.function("tf_argmax_rows_i32_kernel");
+            if (out.argmax.function("tf_argmax_bf16_part") catch null) |fp| {
+                if (out.argmax.function("tf_argmax_bf16_final") catch null) |ff| {
+                    out.greedy_part = fp;
+                    out.greedy_final = ff;
+                }
+            }
             if (try out.mask.attribute(.max_threads_per_block) < 256 or try out.greedy.attribute(.max_threads_per_block) < 256 or try out.draws.draw_rows_fn.?.attribute(.max_threads_per_block) < 1024) return error.Qwen4DrawThreads;
             out.meta = try b.allocate(rows * (@sizeOf(C.sample.Rule) + 4 + out.words * 4));
             out.buffers = 1;
@@ -83,6 +91,13 @@ pub fn Drawer(comptime C: type, comptime L: type, comptime B: type) type {
                 const off = d.rows * @sizeOf(C.sample.Rule);
                 try d.backend.write(d.meta, off, std.mem.sliceAsBytes(pos[0..n]));
                 try d.draws.drawRows(d.backend.stream, ptr, d.vocab, d.meta.ptr, try d.meta.at(off), output, n, null);
+            } else if (n == 1 and bits.len == 0 and d.vocab >= 4096 and (ptr & 15) == 0 and d.meta.len >= 128 * 16 and d.greedy_part != null and d.greedy_final != null) {
+                var ap: C.Args = .{};
+                inline for (.{ ptr, d.meta.ptr, @as(i64, @intCast(d.vocab)) }) |v| ap.add(v);
+                try C.launch.launch(d.greedy_part.?, .{ .grid = .{ .x = 128 }, .block = .{ .x = 256 } }, d.backend.stream, &ap);
+                var af: C.Args = .{};
+                inline for (.{ d.meta.ptr, @as(i32, 128), output }) |v| af.add(v);
+                try C.launch.launch(d.greedy_final.?, .{ .grid = .{ .x = 1 }, .block = .{ .x = 128 } }, d.backend.stream, &af);
             } else {
                 var args: C.Args = .{};
                 args.add(ptr);
