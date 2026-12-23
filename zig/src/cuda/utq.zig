@@ -1,0 +1,428 @@
+//! NVIDIA CUDA (`sm_80..sm_121`) runtime kernels and dispatch helpers for `utq.v1`.
+
+const std = @import("std");
+const driver = @import("driver.zig");
+const module = @import("module.zig");
+const launch_ = @import("launch.zig");
+const stream_ = @import("stream.zig");
+const kernels = @import("kernels.zig");
+
+const Driver = driver.Driver;
+const Module = module.Module;
+const Function = module.Function;
+const Stream = stream_.Stream;
+
+pub fn Backend(comptime utq: type) type {
+    return struct {
+        pub const CodebookId = utq.CodebookId;
+
+        pub const ExpertTile = extern struct {
+            expert: u32,
+            m_start: u32,
+            m_cnt: u32,
+            pad: u32 = 0,
+        };
+
+        pub const FusedDenseDesc = extern struct {
+            words: [4]u64 = .{ 0, 0, 0, 0 },
+            scales: [4]u64 = .{ 0, 0, 0, 0 },
+            rt_end: [4]u32 = .{ 0, 0, 0, 0 },
+            col_off: [4]u32 = .{ 0, 0, 0, 0 },
+            orig_n: [4]u32 = .{ 0, 0, 0, 0 },
+            num_projs: u32 = 0,
+            total_n_rt: u32 = 0,
+            k: u32 = 0,
+            out_stride: u32 = 0,
+        };
+
+        comptime {
+            if (@sizeOf(ExpertTile) != 16) @compileError("ExpertTile ABI size mismatch");
+            if (@sizeOf(FusedDenseDesc) != 128) @compileError("FusedDenseDesc ABI size mismatch");
+        }
+
+        pub const PairSpec = struct {
+            cb: CodebookId,
+            bpw_x2: u8,
+        };
+
+        pub const valid_pairs = [_]PairSpec{
+            .{ .cb = .gauss128_i8, .bpw_x2 = 3 },
+            .{ .cb = .gauss128_i8, .bpw_x2 = 4 },
+            .{ .cb = .gauss128_i8, .bpw_x2 = 5 },
+            .{ .cb = .gauss128_i8, .bpw_x2 = 6 },
+            .{ .cb = .gauss128_i8, .bpw_x2 = 7 },
+            .{ .cb = .gauss512_i8, .bpw_x2 = 8 },
+            .{ .cb = .gauss512_i8, .bpw_x2 = 9 },
+            .{ .cb = .gauss512_i8, .bpw_x2 = 10 },
+            .{ .cb = .gauss512_i8, .bpw_x2 = 11 },
+            .{ .cb = .gauss512_i8, .bpw_x2 = 12 },
+            .{ .cb = .gauss1024_i8, .bpw_x2 = 8 },
+            .{ .cb = .gauss1024_i8, .bpw_x2 = 9 },
+            .{ .cb = .gauss1024_i8, .bpw_x2 = 10 },
+            .{ .cb = .gauss1024_i8, .bpw_x2 = 11 },
+            .{ .cb = .gauss1024_i8, .bpw_x2 = 12 },
+        };
+
+        /// Maps a legal `(cb, bpw_x2)` pair to its dense slot index `0..14`, or null if illegal.
+        pub fn pairIndex(cb: CodebookId, bpw_x2: u8) ?usize {
+            if (!utq.luts.validRateCodebook(bpw_x2, cb)) return null;
+            return switch (cb) {
+                .gauss128_i8 => @as(usize, bpw_x2 - 3),
+                .gauss512_i8 => 5 + @as(usize, bpw_x2 - 8),
+                .gauss1024_i8 => 10 + @as(usize, bpw_x2 - 8),
+            };
+        }
+
+        pub const DenseWeight = struct {
+            words: u64,
+            scales: u64,
+            signs: u64,
+            lut_i8: u64,
+            n: u32,
+            k: u32,
+            eff_n: u32,
+            eff_k: u32,
+            bpw_x2: u8,
+            codebook: CodebookId,
+
+            num_experts: u32,
+            signs_shared: bool,
+        };
+
+        pub const MoeWeight = DenseWeight;
+
+        pub const EmbeddingWeight = struct {
+            words: u64,
+            scales: u64,
+            signs: u64,
+            lut_i8: u64,
+            vocab_pad: u32,
+            vocab_eff: u32,
+            k_pad: u32,
+            eff_k: u32,
+            bpw_x2: u8,
+            codebook: CodebookId,
+        };
+
+        /// Exact tight upper bound on 32-row expert tiles for `slots` routed slots across `num_experts` experts.
+        pub fn maxExpertTiles(slots: u32, num_experts: u32) u32 {
+            const k = @min(slots, num_experts);
+            return k + ((slots - k) >> 5);
+        }
+
+        pub const DenseKernel = enum { dec1, tc16, prefill };
+
+        pub const DenseDispatch = struct {
+            kernel: DenseKernel,
+            grid_x: u32,
+            grid_y: u32,
+            block_x: u32,
+            split_k: u32,
+            reduce_scale: f32,
+        };
+
+        /// Select a row-invariant dense kernel for decode/verify batches M=1..8 via grid.y = rows.
+        pub fn denseDispatch(n: u32, k: u32, rows: u32) DenseDispatch {
+            const n_rt = n / 32;
+            if (rows > 16) return .{ .kernel = .prefill, .grid_x = n_rt, .grid_y = (rows + 31) / 32, .block_x = 128, .split_k = 1, .reduce_scale = 1 };
+            const split = pickSplitK(n, k);
+            if (rows <= 8) return .{ .kernel = .dec1, .grid_x = (n_rt + 1) / 2, .grid_y = rows, .block_x = 256, .split_k = split, .reduce_scale = utq.format.inv_128_f32 };
+            return .{ .kernel = .tc16, .grid_x = n_rt, .grid_y = 1, .block_x = 128, .split_k = split, .reduce_scale = 1 };
+        }
+
+        /// Derive Split-K from the layer shape so concurrency cannot change the reduction order.
+        pub fn pickSplitK(n: u32, k: u32) u32 {
+            if (n < 32 or k < 256) return 1;
+            const n_rt = n >> 5;
+            const target_ctas: u32 = 256;
+            if (n_rt >= target_ctas) return 1;
+            const want = (target_ctas + n_rt - 1) / n_rt;
+            return @max(@as(u32, 1), @min(@as(u32, 8), @min(want, k >> 7)));
+        }
+
+        /// Validates Split-K decode batch bounds (`1..4`); larger batches must use the batched dense/prefill paths.
+        pub fn validateDecodeSkBatch(b_actual: u32) !void {
+            if (b_actual == 0 or b_actual > 4) return error.UnsupportedBatchSize;
+        }
+
+        fn fmtZ(buf: []u8, comptime fmt_str: []const u8, args: anytype) ![:0]const u8 {
+            if (buf.len == 0) return error.NoSpaceLeft;
+            const s = try std.fmt.bufPrint(buf[0 .. buf.len - 1], fmt_str, args);
+            buf[s.len] = 0;
+            return buf[0..s.len :0];
+        }
+
+        pub fn decodeSkName(buf: []u8, cb: CodebookId, bpw_x2: u8, b_tok: u8) ![:0]const u8 {
+            if (!utq.luts.validRateCodebook(bpw_x2, cb)) return error.InvalidRateCodebook;
+            if (b_tok != 1 and b_tok != 4) return error.InvalidBatchSize;
+            return fmtZ(buf, "utq_dec_sk_cb{d}_r{d}_b{d}", .{ @backingInt(cb), bpw_x2, b_tok });
+        }
+
+        pub fn denseDecodeName(buf: []u8, cb: CodebookId, bpw_x2: u8, b_tok: u8) ![:0]const u8 {
+            if (!utq.luts.validRateCodebook(bpw_x2, cb)) return error.InvalidRateCodebook;
+            if (b_tok != 1 and b_tok != 2) return error.InvalidBatchSize;
+            return fmtZ(buf, "utq_dense_dec_cb{d}_r{d}_b{d}", .{ @backingInt(cb), bpw_x2, b_tok });
+        }
+
+        pub fn denseTcName(buf: []u8, cb: CodebookId, bpw_x2: u8, b_mma: u8) ![:0]const u8 {
+            if (!utq.luts.validRateCodebook(bpw_x2, cb)) return error.InvalidRateCodebook;
+            if (b_mma != 8 and b_mma != 16 and b_mma != 32) return error.InvalidBatchSize;
+            return fmtZ(buf, "utq_dense_tc_cb{d}_r{d}_b{d}", .{ @backingInt(cb), bpw_x2, b_mma });
+        }
+
+        pub fn prefillBf16Name(buf: []u8, cb: CodebookId, bpw_x2: u8) ![:0]const u8 {
+            if (!utq.luts.validRateCodebook(bpw_x2, cb)) return error.InvalidRateCodebook;
+            return fmtZ(buf, "utq_pre_bf16_cb{d}_r{d}", .{ @backingInt(cb), bpw_x2 });
+        }
+
+        pub fn dequantBf16Name(buf: []u8, cb: CodebookId, bpw_x2: u8) ![:0]const u8 {
+            if (!utq.luts.validRateCodebook(bpw_x2, cb)) return error.InvalidRateCodebook;
+            return fmtZ(buf, "utq_deq_bf16_cb{d}_r{d}", .{ @backingInt(cb), bpw_x2 });
+        }
+
+        pub fn embedBf16Name(buf: []u8, cb: CodebookId, bpw_x2: u8) ![:0]const u8 {
+            if (!utq.luts.validRateCodebook(bpw_x2, cb)) return error.InvalidRateCodebook;
+            return fmtZ(buf, "utq_emb_bf16_cb{d}_r{d}", .{ @backingInt(cb), bpw_x2 });
+        }
+
+        pub const Kernels = struct {
+            d: *const Driver,
+            mod: Module,
+            int8_gs64_bf16: Function,
+            prep_bf16: Function,
+            prep_dense_bf16: Function,
+            fill_dense_tiles: Function,
+            splitk_reduce: Function,
+            dense_splitk_reduce: Function,
+            build_expert_tiles: Function,
+            round_bf16: Function,
+            swiglu: Function,
+            dec_sk1: [valid_pairs.len]Function,
+            dec_sk4: [valid_pairs.len]Function,
+            dense_dec1: [valid_pairs.len]Function,
+            dense_dec2: [valid_pairs.len]Function,
+            dense_tc8: [valid_pairs.len]Function,
+            dense_tc16: [valid_pairs.len]Function,
+            dense_tc32: [valid_pairs.len]Function,
+            pre_bf16: [valid_pairs.len]Function,
+            deq_bf16: [valid_pairs.len]Function,
+            emb_bf16: [valid_pairs.len]Function,
+
+            pub fn load(d: *const Driver) !Kernels {
+                if (!kernels.available) return error.BuiltWithoutKernels;
+                var mod = try Module.load(d, kernels.utq);
+                errdefer mod.unload();
+                return fromModule(d, mod);
+            }
+
+            pub fn fromModule(d: *const Driver, mod: Module) !Kernels {
+                var out: Kernels = .{
+                    .d = d,
+                    .mod = mod,
+                    .int8_gs64_bf16 = try mod.function("utq_int8_gs64_bf16"),
+                    .prep_bf16 = try mod.function("utq_prep_bf16_su"),
+                    .prep_dense_bf16 = try mod.function("utq_prep_dense_bf16"),
+                    .fill_dense_tiles = try mod.function("utq_fill_dense_tiles"),
+                    .splitk_reduce = try mod.function("utq_splitk_reduce_f32"),
+                    .dense_splitk_reduce = try mod.function("utq_dense_splitk_reduce_bf16"),
+                    .build_expert_tiles = try mod.function("utq_build_expert_tiles"),
+                    .round_bf16 = try mod.function("utq_round_bf16"),
+                    .swiglu = try mod.function("utq_swiglu_bf16"),
+                    .dec_sk1 = undefined,
+                    .dec_sk4 = undefined,
+                    .dense_dec1 = undefined,
+                    .dense_dec2 = undefined,
+                    .dense_tc8 = undefined,
+                    .dense_tc16 = undefined,
+                    .dense_tc32 = undefined,
+                    .pre_bf16 = undefined,
+                    .deq_bf16 = undefined,
+                    .emb_bf16 = undefined,
+                };
+                var buf: [64]u8 = undefined;
+                for (valid_pairs, 0..) |p, i| {
+                    out.dec_sk1[i] = try mod.function(try decodeSkName(&buf, p.cb, p.bpw_x2, 1));
+                    out.dec_sk4[i] = try mod.function(try decodeSkName(&buf, p.cb, p.bpw_x2, 4));
+                    out.dense_dec1[i] = try mod.function(try denseDecodeName(&buf, p.cb, p.bpw_x2, 1));
+                    out.dense_dec2[i] = try mod.function(try denseDecodeName(&buf, p.cb, p.bpw_x2, 2));
+                    out.dense_tc8[i] = try mod.function(try denseTcName(&buf, p.cb, p.bpw_x2, 8));
+                    out.dense_tc16[i] = try mod.function(try denseTcName(&buf, p.cb, p.bpw_x2, 16));
+                    out.dense_tc32[i] = try mod.function(try denseTcName(&buf, p.cb, p.bpw_x2, 32));
+                    out.pre_bf16[i] = try mod.function(try prefillBf16Name(&buf, p.cb, p.bpw_x2));
+                    out.deq_bf16[i] = try mod.function(try dequantBf16Name(&buf, p.cb, p.bpw_x2));
+                    out.emb_bf16[i] = try mod.function(try embedBf16Name(&buf, p.cb, p.bpw_x2));
+                }
+                return out;
+            }
+
+            pub fn unload(self: *Kernels) void {
+                self.mod.unload();
+                self.* = undefined;
+            }
+
+            pub fn launchPrepDenseBf16(
+                self: *const Kernels,
+                stream: Stream,
+                x_bf16: u64,
+                signs_bits: u64,
+                x_rot_bf16: u64,
+                orig_k: u32,
+                pad_k: u32,
+                n_tokens: u32,
+            ) !void {
+                var a: launch_.Args = .{};
+                a.add(x_bf16);
+                a.add(signs_bits);
+                a.add(x_rot_bf16);
+                a.add(orig_k);
+                a.add(pad_k);
+                a.add(n_tokens);
+                const total_warps = n_tokens * (pad_k >> 7);
+                const grid_x = (total_warps + 3) >> 2;
+                try launch_.launch(self.prep_dense_bf16, .{ .grid = .{ .x = grid_x }, .block = .{ .x = 128 } }, stream, &a);
+            }
+
+            pub fn launchDecodeSk(
+                self: *const Kernels,
+                stream: Stream,
+                cb: CodebookId,
+                bpw_x2: u8,
+                words: u64,
+                scales: u64,
+                x_rot_bf16: u64,
+                expert_ids: u64,
+                y_or_partial: u64,
+                lut_i8: u64,
+                n: u32,
+                k: u32,
+                n_groups: u32,
+                b_actual: u32,
+                split_k: u32,
+            ) !void {
+                const idx = pairIndex(cb, bpw_x2) orelse return error.InvalidRateCodebook;
+                try validateDecodeSkBatch(b_actual);
+                var a: launch_.Args = .{};
+                a.add(words);
+                a.add(scales);
+                a.add(x_rot_bf16);
+                a.add(expert_ids);
+                a.add(y_or_partial);
+                a.add(lut_i8);
+                a.add(@as(i32, @intCast(n)));
+                a.add(@as(i32, @intCast(k)));
+                a.add(@as(i32, @intCast(n_groups)));
+                a.add(@as(i32, @intCast(b_actual)));
+                a.add(@as(i32, @intCast(split_k)));
+                const f = if (b_actual <= 1) self.dec_sk1[idx] else self.dec_sk4[idx];
+                try launch_.launch(f, .{
+                    .grid = .{ .x = n >> 5, .y = n_groups, .z = @max(split_k, 1) },
+                    .block = .{ .x = 128 },
+                }, stream, &a);
+            }
+
+            pub fn launchPrefillBf16(
+                self: *const Kernels,
+                stream: Stream,
+                cb: CodebookId,
+                bpw_x2: u8,
+                words: u64,
+                scales: u64,
+                x_rot_bf16: u64,
+                tiles: u64,
+                y_f32: u64,
+                lut_i8: u64,
+                n: u32,
+                k: u32,
+                n_tiles: u32,
+                dense: u64,
+                rows: u32,
+            ) !void {
+                const idx = pairIndex(cb, bpw_x2) orelse return error.InvalidRateCodebook;
+                var a: launch_.Args = .{};
+                a.add(words);
+                a.add(scales);
+                a.add(x_rot_bf16);
+                a.add(tiles);
+                a.add(y_f32);
+                a.add(lut_i8);
+                a.add(@as(i32, @intCast(n)));
+                a.add(@as(i32, @intCast(k)));
+                a.add(dense);
+                a.add(rows);
+                try launch_.launch(self.pre_bf16[idx], .{
+                    .grid = .{ .x = n >> 5, .y = n_tiles },
+                    .block = .{ .x = 128 },
+                }, stream, &a);
+            }
+
+            pub fn launchInt8Gs64Bf16(self: *const Kernels, stream: Stream, w: u64, scales: u64, x: u64, y: u64, m: u32, n: u32, k: u32) !void {
+                const config = try gs64Config(m, n, k);
+                var a: launch_.Args = .{};
+                inline for (.{ w, scales, x, y, m, n, k }) |v| a.add(v);
+                try launch_.launch(self.int8_gs64_bf16, config, stream, &a);
+            }
+
+            pub fn launchDense(self: *const Kernels, stream: Stream, w: DenseWeight, rot: u64, partial: u64, dst: u64, rows: u32) !void {
+                const i = pairIndex(w.codebook, w.bpw_x2) orelse return error.InvalidRateCodebook;
+                const d = denseDispatch(w.n, w.k, rows);
+                if (d.kernel == .prefill) {
+                    return self.launchPrefillBf16(stream, w.codebook, w.bpw_x2, w.words, w.scales, rot, 0, 0, w.lut_i8, w.n, w.k, d.grid_y, dst, rows);
+                }
+                var desc: FusedDenseDesc = .{ .num_projs = 1, .total_n_rt = w.n / 32, .k = w.k, .out_stride = w.n };
+                desc.words[0] = w.words;
+                desc.scales[0] = w.scales;
+                desc.orig_n[0] = w.n;
+                desc.rt_end[0] = desc.total_n_rt;
+                const f = if (d.kernel == .dec1) self.dense_dec1[i] else self.dense_tc16[i];
+                var args: launch_.Args = .{};
+                inline for (.{ desc, rot, partial, dst, w.lut_i8, rows, d.split_k }) |v| args.add(v);
+                try launch_.launch(f, .{ .grid = .{ .x = d.grid_x, .y = d.grid_y, .z = d.split_k }, .block = .{ .x = d.block_x } }, stream, &args);
+                if (d.split_k == 1) return;
+                var reduce: launch_.Args = .{};
+                inline for (.{ desc, partial, dst, rows, d.split_k, d.reduce_scale }) |v| reduce.add(v);
+                try launch_.launch(self.dense_splitk_reduce, .{ .grid = .{ .x = (w.n + 255) / 256, .y = rows }, .block = .{ .x = 256 } }, stream, &reduce);
+            }
+
+            pub fn launchEmbedBf16(
+                self: *const Kernels,
+                stream: Stream,
+                emb: EmbeddingWeight,
+                d_ids: u64,
+                out_bf16: u64,
+                n_tokens: u32,
+                id_is_i64: bool,
+            ) !void {
+                const idx = pairIndex(emb.codebook, emb.bpw_x2) orelse return error.InvalidRateCodebook;
+                var a: launch_.Args = .{};
+                a.add(emb.words);
+                a.add(emb.scales);
+                a.add(emb.signs);
+                a.add(emb.lut_i8);
+                a.add(d_ids);
+                a.add(out_bf16);
+                a.add(emb.vocab_eff);
+                a.add(emb.k_pad);
+                a.add(emb.eff_k);
+                a.add(n_tokens);
+                a.add(@as(u32, @intFromBool(id_is_i64)));
+                const total_warps = n_tokens * (emb.k_pad >> 7);
+                try launch_.launch(self.emb_bf16[idx], .{
+                    .grid = .{ .x = (total_warps + 3) >> 2 },
+                    .block = .{ .x = 128 },
+                }, stream, &a);
+            }
+        };
+    };
+}
+
+pub fn gs64Config(m: u32, n: u32, k: u32) !launch_.Config {
+    if (m == 0 or n == 0 or k == 0 or k % 64 != 0) return error.InvalidAuxShape;
+    const rows: u32 = if (m <= 16) 1 else 4;
+    return .{ .grid = .{ .x = 1 + (n - 1) / 4, .y = @min(65535, 1 + (m - 1) / rows) }, .block = .{ .x = 128 } };
+}
+
+pub fn gs64Bytes(n: u32, k: u32) !struct { weight: usize, scales: usize } {
+    _ = try gs64Config(1, n, k);
+    const count = try std.math.mul(usize, n, k);
+    return .{ .weight = count, .scales = count / 64 * @sizeOf(f16) };
+}

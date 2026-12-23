@@ -102,3 +102,15 @@ test "contract image: NemoChonk vision selects nc_vision for all 9 launches" {
     }
     try std.testing.expectEqual(@as(usize, 9), count);
 }
+
+test "contract image: UTQ selects its embedded image for every registered symbol" {
+    try std.testing.expectEqualStrings("utq", try resolve("utq"));
+    const registry = @import("core").contract.registry;
+    var count: usize = 0;
+    for (registry.all_cuda) |r| {
+        if (!std.mem.eql(u8, r.launch.image, "utq")) continue;
+        try std.testing.expectEqualStrings("utq", try resolve(r.launch.image));
+        count += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 160), count);
+}

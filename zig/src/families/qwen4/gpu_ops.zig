@@ -73,7 +73,8 @@ pub fn Ops(comptime G: type) type {
             if (x.rows == 0 or x.width != matrix.params.k or x.kind != .bf16) return o.refuse(matrix, x);
             const y = try o.take(x.rows, @intCast(matrix.params.n));
             const most: usize = if (@hasDecl(G, "projection_rows")) G.projection_rows else x.rows;
-            if (x.rows <= most) {
+            const wide_utq = @hasDecl(G, "UtqWeights") and G.kind == .cuda and G.UtqWeights != void and matrix.isUtq();
+            if (x.rows <= most or wide_utq) {
                 try o.gpu.project(matrix, x, y);
                 return y;
             }
@@ -359,7 +360,7 @@ pub fn Ops(comptime G: type) type {
                 for (matrices) |m| {
                     if (x.width != m.params.k or x.kind != .bf16) return error.Qwen4ProjectionShape;
                     const n: usize = @intCast(m.params.n);
-                    try o.gpu.project(m, x, .{ .buffer = out.buffer, .offset = out.offset + col * 2, .rows = 1, .width = n, .kind = .bf16 });
+                    try o.gpu.project(m, x, .{ .buffer = out.buffer, .offset = out.offset + col * 2, .rows = 1, .width = n, .kind = .bf16, .allocation_bytes = n * 2 });
                     col += n;
                 }
                 return out;

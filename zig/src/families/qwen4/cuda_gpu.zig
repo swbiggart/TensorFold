@@ -32,10 +32,10 @@ pub fn WithMtpProbe(comptime C: type, comptime Probe: type) type {
     return struct {
         const Self = @This();
         pub const Storage = B;
+        pub const UtqWeights = if (@hasDecl(C, "utq")) @import("cuda_utq_weights.zig").Weights(C) else void;
         pub const MtpLayer = if (SafetensorsMoe != void) SafetensorsMoe.LayerBuffers else void;
         pub const kind: @import("native_admission.zig").Backend = .cuda;
         pub const projection_rows = core.weight_only.max_rows; // Ops.project slices longer calls
-        /// The ANE prompt share exists only on the Metal backend.
         pub const has_ane = false;
         pub const has_decode_graph = DecodeGraph != void;
         pub const Images = struct { projection: []const u8, hc_scalar: []const u8, hc: []const u8, gdn: []const u8, attention: []const u8, batch: []const u8, ple: []const u8 };
@@ -46,6 +46,7 @@ pub fn WithMtpProbe(comptime C: type, comptime Probe: type) type {
         exlr8: ?Exlr8 = null,
         exl3: ?Exl3 = null,
         fitq: ?Fitq = null,
+        utq: ?UtqWeights = null,
         hc_opt: HcOpt = .{},
         decode_graph: if (DecodeGraph == void) void else ?DecodeGraph = if (DecodeGraph == void) {} else null,
         safetensors_moe: ?SafetensorsMoe = null,
@@ -76,7 +77,6 @@ pub fn WithMtpProbe(comptime C: type, comptime Probe: type) type {
         pack_columns: ?C.Function = null,
         wide_x: ?C.DeviceBuffer = null, // Reusable input scratch.
         split_sums: ?C.DeviceBuffer = null, // Split tile group sums, one row slice at a time.
-        /// Cache regrouped weights by device address.
         regrouped: std.AutoHashMapUnmanaged(usize, C.DeviceBuffer) = .empty,
         regrouped_a: ?std.mem.Allocator = null,
         regrouped_full: bool = false,
@@ -85,10 +85,9 @@ pub fn WithMtpProbe(comptime C: type, comptime Probe: type) type {
         trace: ?@import("node_trace.zig").Sink(B) = null,
         profile: ?@import("profile.zig").Profile = null,
         marks: ?[2]C.Event = null, // TF_QWEN4_PROFILE's part start and end on the inference stream
-        /// Fused rows by weight type, log2 height and projection direction.
         hcn_rows: ?HcnRows.Functions(C) = null,
         pub fn supportsLastStateOnly(g: *const Self) bool {
-            return SafetensorsMoe != void and g.safetensors_moe != null;
+            return (UtqWeights != void and g.utq != null) or (SafetensorsMoe != void and g.safetensors_moe != null);
         }
         pub fn load(a: std.mem.Allocator, b: *B, c: *const cfg.Config, p: *cfg.Problem, images: Images, rounding: core.hc_pointwise.Rounding) !Self {
             try b.enter();
@@ -208,6 +207,7 @@ pub fn WithMtpProbe(comptime C: type, comptime Probe: type) type {
             try packed_experts.shared(g, layer, x, acts, out);
         }
         pub fn expertsForward(g: *Self, layer: usize, x: Tensor, logits: Tensor, shared_gate: Tensor, shared: Tensor, picks: Tensor, weights: Tensor, acts: Tensor, expert_out: Tensor, y: Tensor) !void {
+            if (UtqWeights != void) if (g.utq) |*u| return u.routedExperts(g.backend.stream, layer, x, logits, shared_gate, shared, picks, weights, y);
             if (Fitq != void) if (g.fitq) |*v|
                 return v.forward(g, layer, x, logits, shared_gate, shared, picks, weights, expert_out, y);
             if (Exl3 != void) if (g.exl3) |*v|
@@ -228,6 +228,7 @@ pub fn WithMtpProbe(comptime C: type, comptime Probe: type) type {
             if (Tfp6 != void) if (g.tfp6) |*e| e.deinit();
             if (SafetensorsMoe != void) if (g.safetensors_moe) |*e| e.deinit();
             if (Exl3 != void) if (g.exl3) |*e| e.deinit();
+            if (UtqWeights != void) if (g.utq) |*u| u.deinit();
             if (Fitq != void) if (g.fitq) |*e| e.deinit();
             if (DecodeGraph != void) if (g.decode_graph) |*dg| dg.deinit();
             g.hc_opt.deinit();
@@ -262,7 +263,6 @@ pub fn WithMtpProbe(comptime C: type, comptime Probe: type) type {
             if (c.clock_gettime(c.CLOCK.MONOTONIC, &ts) != 0) return 0;
             return @as(f64, @floatFromInt(ts.sec)) + @as(f64, @floatFromInt(ts.nsec)) * 1e-9;
         }
-        /// TF_QWEN4_PROFILE only: a timing event where a part's launches begin.
         pub fn profileStart(g: *Self) !void {
             if (g.marks == null) {
                 var start = try C.Event.init(g.backend.driver, true);
@@ -271,7 +271,6 @@ pub fn WithMtpProbe(comptime C: type, comptime Probe: type) type {
             }
             try g.marks.?[0].record(g.backend.stream);
         }
-        /// TF_QWEN4_PROFILE only: the part's stream seconds, after waiting for its last launch.
         pub fn profileCut(g: *Self) !f64 {
             const m = g.marks orelse return error.Qwen4ProfileStart;
             try m[1].record(g.backend.stream);
@@ -332,6 +331,11 @@ pub fn WithMtpProbe(comptime C: type, comptime Probe: type) type {
             var p = w.params;
             p.rows = @intCast(x.rows);
             if (y.rows != x.rows or y.width != w.params.n) return error.Qwen4ProjectionShape;
+            if (UtqWeights != void and w.isUtq()) {
+                const u = if (g.utq) |*v| v else return error.MissingUtqWeights;
+                if (w.utq_int8_gs64) return u.projectInt8Gs64(g.backend.stream, w, x, y);
+                return u.projectTrellis(g.backend.stream, w, x, y);
+            }
             if (Fitq != void and w.isFitq()) return (if (g.fitq) |*v| v else return error.MissingFitq).project(g.backend.stream, w, x, y);
             if (Exl3 != void and w.exl3_halves != 0) return (if (g.exl3) |*v| v else return error.Qwen4RoutedLayer).project(g.backend.stream, w, x, y);
             if (x.rows > projection_rows) return error.Qwen4ProjectionShape;
@@ -349,7 +353,6 @@ pub fn WithMtpProbe(comptime C: type, comptime Probe: type) type {
             if (g.verify_projection) return proj.encodeVerify(g.backend.stream, p, input, weight, scales, biases, out);
             return proj.encode(g.backend.stream, p, input, weight, scales, biases, out);
         }
-        /// Copy all projected columns in one launch or fall back to row copies.
         pub fn packColumns(g: *Self, y: Tensor, out: Tensor, col: usize) !bool {
             return HcOptMod.packColumns(C, g, y, out, col);
         }
