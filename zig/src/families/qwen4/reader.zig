@@ -31,8 +31,9 @@ pub const Reader = struct {
     }
     /// `openLayout` with the choice of maps made by the caller: `lazy` is refused where a loader keeps mapped slices.
     pub fn openMaps(a: std.mem.Allocator, io: std.Io, dir: []const u8, c: *const cfg.Config, shared_expert: weights.SharedExpert, lazy: bool, p: *cfg.Problem) !Reader {
+        if (c.quant.mode == .utq) try @import("utq_serve.zig").verifyOpen(a, io, dir, c, p);
         const release = @import("exlr8_release.zig");
-        if (lazy and (release.is(io, dir) or c.quant.mode == .exl3)) return p.reject("TF_QWEN4_LAZY_MAPS=1: EXLR8 release folders and EXL3 checkpoints are mapped whole");
+        if (lazy and (release.is(io, dir) or c.quant.mode == .exl3 or c.quant.mode == .utq)) return p.reject("TF_QWEN4_LAZY_MAPS=1: EXLR8, EXL3 and UTQ checkpoints are mapped whole");
         var ck = if (release.is(io, dir)) try release.open(a, io, dir, c, p) else blk: {
             const result = if (lazy) checkpoint.Checkpoint.openModelLazy(a, io, dir) else checkpoint.Checkpoint.openModel(a, io, dir);
             break :blk result catch |err| {

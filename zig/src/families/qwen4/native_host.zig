@@ -154,6 +154,12 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
             defer a.free(text);
             var c = try cfg.parse(a, text, p);
             defer c.deinit();
+            if (c.quant.mode != .utq and @import("utq_serve.zig").hasManifest(a, io, o.dir)) return p.reject("UTQ requires quant_method=utq");
+            if (c.quant.mode == .utq) {
+                if (o.vision != null or (o.drafts and o.drafter != null)) return p.reject("UTQ text does not support vision or external drafters");
+                if (o.mtp_drafts != null and o.mtp_drafts.? > 0) return p.reject("UTQ MTP execution is unsupported");
+                if (o.loops != null or o.hc_cascade != null) return p.reject("UTQ does not admit extra adapters");
+            }
             const default_context = if (@hasDecl(P, "defaultContext") and o.context == null)
                 P.defaultContext(a, io, o.dir, &c)
             else
@@ -179,7 +185,7 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
                         .priced = prices != null,
                     }, p);
                 }
-            } else if (c.experts > 0 and c.mtp_layers > 0 and (o.mtp_drafts orelse default_mtp_depth) > 0) {
+            } else if (c.quant.mode != .utq and c.experts > 0 and c.mtp_layers > 0 and (o.mtp_drafts orelse default_mtp_depth) > 0) {
                 try @import("mtp_config.zig").check(&c, p);
             };
             h.p = try P.open(a, io, o);
@@ -224,7 +230,7 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
                 const pinned: u64 = if (mode == .host) if (@hasDecl(P, "pinnedRoom")) platform.pinnedRoom(a, io) catch return p.reject("--embedding-residency host: available host memory cannot be measured") else 0 else 0;
                 const shared_pool = if (mode == .host) if (@hasDecl(P, "sharedPool")) try platform.sharedPool() else false else false;
                 const is_metal4 = if (@hasDecl(P, "isMetal4")) platform.isMetal4() else false;
-                const wide_prefill = (comptime E.Gpu.kind == .metal) and is_metal4 and c.experts > 0 and (c.quant.mode == .exl3 or (uses_tfp6 and tfp6_rows == 0));
+                const wide_prefill = (comptime E.Gpu.kind == .metal) and is_metal4 and c.experts > 0 and (c.quant.mode == .exl3 or c.quant.mode == .utq or (uses_tfp6 and tfp6_rows == 0));
                 const cuda_wide = (comptime E.Gpu.kind == .cuda) and @import("prompt_rows.zig").cudaWidePrefill(c.experts, c.quant.mode, uses_tfp6);
                 const metal_pw = [_]usize{ 8192, 4096, 2048, 1024, 512, 256, 0 };
                 const pw_memory: usize = if (room >= @as(u64, 64) << 30) 0 else if (room >= @as(u64, 32) << 30) 1 else if (room >= @as(u64, 16) << 30) 2 else 6;
@@ -363,6 +369,7 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
         }
         fn policyOf(c: *const cfg.Config, e: anytype) []const u8 {
             if (e.reader.checkpoint.fitq != null) return "Qwen4 FITQ 1.0 projections and routed experts with A8 activations";
+            if (c.quant.mode == .utq) return "Qwen4 MoE, UTQ projections and experts with BF16 activations and NF4 PLE";
             if (c.quant.mode == .exl3) return "Qwen4 MoE, EXL3 projections and experts with disk-mapped n-gram rows";
             if (e.reader.stats.shared_expert == .tfp6) return "Qwen4 MoE, TFP6 routed and shared experts with checkpoint-flagged A8";
             if (comptime @hasField(E, "expert_identity")) if (e.expert_identity != null) return "Qwen4 MoE, EXLR8 routed units with bf16 activations";

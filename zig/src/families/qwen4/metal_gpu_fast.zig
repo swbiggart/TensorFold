@@ -74,9 +74,14 @@ fn enabled(g: anytype) bool {
     return if (has_m4) g.backend.metal4_kernels and g.backend.device.tensorUnits() else false;
 }
 
+fn isUtq(m: anytype) bool {
+    const T = if (@typeInfo(@TypeOf(m)) == .pointer) @TypeOf(m.*) else @TypeOf(m);
+    return if (@hasDecl(T, "isUtq")) m.isUtq() else false;
+}
+
 pub fn projectPair(g: anytype, w0: anytype, w1: anytype, x: anytype, y0: anytype, y1: anytype) !bool {
     if (!enabled(g)) return false;
-    if (w0.exl3_halves != 0 or w1.exl3_halves != 0) return false;
+    if (w0.exl3_halves != 0 or w1.exl3_halves != 0 or isUtq(w0) or isUtq(w1)) return false;
     const fast = if (g.bf16) |*f| f else return false;
     const Bf16 = Bf16Mod.Kernels(@TypeOf(g.*).Metal);
     var p0 = w0.params;
@@ -100,7 +105,7 @@ pub fn projectPacked(g: anytype, matrices: anytype, x: anytype, out: anytype) !b
     if (x.rows == 0 or x.rows > G.projection_rows) return false;
     var total_n: usize = 0;
     for (matrices) |m| {
-        if (m.exl3_halves != 0 or !Bf16.canHandle(m.params, x.offset) or m.params.k != @as(c_int, @intCast(x.width))) return false;
+        if (m.exl3_halves != 0 or isUtq(m) or !Bf16.canHandle(m.params, x.offset) or m.params.k != @as(c_int, @intCast(x.width))) return false;
         total_n += @intCast(m.params.n);
     }
     if (out.rows != x.rows or out.width != total_n) return error.Qwen4ProjectionShape;
@@ -119,11 +124,11 @@ pub fn projectPacked(g: anytype, matrices: anytype, x: anytype, out: anytype) !b
 pub fn hcFused(g: anytype, hc: anytype, h: anytype, normed: anytype, low: anytype, mixed: anytype, inject_out: anytype, eps: f32) !bool {
     const G = @TypeOf(g.*);
     if (comptime @hasDecl(G.Metal, "Pipeline")) if (g.int8_prefill.hc) |*hc_i8| {
-        const down_ok = hc.down.exl3_halves == 0 and (hc.down.params.format == .bf16 or hc.down.params.format == .f16);
-        const up_ok = hc.up.exl3_halves == 0 and (hc.up.params.format == .bf16 or hc.up.params.format == .f16);
+        const down_ok = hc.down.exl3_halves == 0 and !isUtq(hc.down) and (hc.down.params.format == .bf16 or hc.down.params.format == .f16);
+        const up_ok = hc.up.exl3_halves == 0 and !isUtq(hc.up) and (hc.up.params.format == .bf16 or hc.up.params.format == .f16);
         if (hc.norm.prepared and down_ok and up_ok) {
             const iw = if (inject_out != null) (hc.inject orelse return error.Qwen4InjectionMissing) else null;
-            const inj_ok = if (iw) |m| (m.exl3_halves == 0 and m.params.format == hc.down.params.format) else true;
+            const inj_ok = if (iw) |m| (m.exl3_halves == 0 and !isUtq(m) and m.params.format == hc.down.params.format) else true;
             if (inj_ok and hc_i8.encodeBoundary(
                 try g.encoder(),
                 h.rows,
@@ -151,7 +156,7 @@ pub fn hcFused(g: anytype, hc: anytype, h: anytype, normed: anytype, low: anytyp
     const Bf16 = Bf16Mod.Kernels(G.Metal);
     if (!hc.norm.prepared or h.rows == 0 or h.rows > G.projection_rows) return false;
     if ((h.offset & 7) != 0 or (normed.offset & 15) != 0 or (low.offset & 15) != 0 or (g.c.hidden & 3) != 0) return false;
-    if (hc.down.exl3_halves != 0 or hc.up.exl3_halves != 0) return false;
+    if (hc.down.exl3_halves != 0 or hc.up.exl3_halves != 0 or isUtq(hc.down) or isUtq(hc.up)) return false;
     var down_p = hc.down.params;
     down_p.rows = @intCast(h.rows);
     var up_p = hc.up.params;
@@ -160,7 +165,7 @@ pub fn hcFused(g: anytype, hc: anytype, h: anytype, normed: anytype, low: anytyp
     var inj_p: core.weight_only.Params = undefined;
     if (inject_out != null) {
         const iw = hc.inject orelse return error.Qwen4InjectionMissing;
-        if (iw.exl3_halves != 0) return false;
+        if (iw.exl3_halves != 0 or isUtq(iw)) return false;
         inj_p = iw.params;
         inj_p.rows = @intCast(h.rows);
         if (!Bf16.canHandle(inj_p, normed.offset)) return false;
@@ -216,11 +221,11 @@ pub fn hcWritebackNorm(g: anytype, h: anytype, branch: anytype, injection: anyty
 pub fn hcFusedPreNormed(g: anytype, hc: anytype, rows: usize, low: anytype, mixed: anytype, inject_out: anytype) !bool {
     const G = @TypeOf(g.*);
     if (comptime @hasDecl(G.Metal, "Pipeline")) if (g.int8_prefill.hc) |*hc_i8| if (hc_i8.pre_h != null) {
-        const down_ok = hc.down.exl3_halves == 0 and (hc.down.params.format == .bf16 or hc.down.params.format == .f16);
-        const up_ok = hc.up.exl3_halves == 0 and (hc.up.params.format == .bf16 or hc.up.params.format == .f16);
+        const down_ok = hc.down.exl3_halves == 0 and !isUtq(hc.down) and (hc.down.params.format == .bf16 or hc.down.params.format == .f16);
+        const up_ok = hc.up.exl3_halves == 0 and !isUtq(hc.up) and (hc.up.params.format == .bf16 or hc.up.params.format == .f16);
         if (hc.norm.prepared and down_ok and up_ok) {
             const iw = if (inject_out != null) (hc.inject orelse return error.Qwen4InjectionMissing) else null;
-            const inj_ok = if (iw) |m| (m.exl3_halves == 0 and m.params.format == hc.down.params.format) else true;
+            const inj_ok = if (iw) |m| (m.exl3_halves == 0 and !isUtq(m) and m.params.format == hc.down.params.format) else true;
             if (inj_ok and hc_i8.encodeBoundary(
                 try g.encoder(),
                 rows,
@@ -250,7 +255,7 @@ pub fn hcFusedPreNormed(g: anytype, hc: anytype, rows: usize, low: anytype, mixe
     const Bf16 = Bf16Mod.Kernels(G.Metal);
     const pn = g.pre_normed orelse return false;
     if (rows == 0 or rows > g.pre_normed_rows or rows > G.projection_rows or (low.offset & 15) != 0 or (g.c.hidden & 3) != 0) return false;
-    if (hc.down.exl3_halves != 0 or hc.up.exl3_halves != 0) return false;
+    if (hc.down.exl3_halves != 0 or hc.up.exl3_halves != 0 or isUtq(hc.down) or isUtq(hc.up)) return false;
     var down_p = hc.down.params;
     down_p.rows = @intCast(rows);
     var up_p = hc.up.params;
@@ -259,7 +264,7 @@ pub fn hcFusedPreNormed(g: anytype, hc: anytype, rows: usize, low: anytype, mixe
     var inj_p: core.weight_only.Params = undefined;
     if (inject_out != null) {
         const iw = hc.inject orelse return error.Qwen4InjectionMissing;
-        if (iw.exl3_halves != 0) return false;
+        if (iw.exl3_halves != 0 or isUtq(iw)) return false;
         inj_p = iw.params;
         inj_p.rows = @intCast(rows);
         if (!Bf16.canHandle(inj_p, 0)) return false;
@@ -298,7 +303,8 @@ pub fn routedFused(
     const fast = if (g.bf16) |*f| f else return false;
     const Bf16 = Bf16Mod.Kernels(G.Metal);
     if (layer >= ex.layers.items.len or x.rows == 0 or x.rows > ex.max_rows or x.rows > G.projection_rows) return false;
-    if (router_w.exl3_halves != 0 or shared_router_w.exl3_halves != 0 or dense.gate.exl3_halves != 0 or dense.up.exl3_halves != 0 or dense.down.exl3_halves != 0) return false;
+    if (router_w.exl3_halves != 0 or shared_router_w.exl3_halves != 0 or dense.gate.exl3_halves != 0 or dense.up.exl3_halves != 0 or dense.down.exl3_halves != 0 or
+        isUtq(router_w) or isUtq(shared_router_w) or isUtq(dense.gate) or isUtq(dense.up) or isUtq(dense.down)) return false;
     var rp = router_w.params;
     var srp = shared_router_w.params;
     var gp = dense.gate.params;

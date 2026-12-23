@@ -305,7 +305,7 @@ pub fn Gpu(comptime M: type) type {
             if (x.kind != .bf16 or out.kind != .bf16 or matrices.len < 2 or matrices.len > 4) return false;
             var products: [4]Projection.Product = undefined;
             for (matrices, products[0..matrices.len]) |m, *product| {
-                if (m.exl3_halves != 0 or m.params.k <= 0 or x.width != m.params.k) return false;
+                if (m.exl3_halves != 0 or m.isUtq() or m.params.k <= 0 or x.width != m.params.k) return false;
                 var p = m.params;
                 p.rows = 1;
                 product.* = .{ .p = p, .w = raw(Projection.View, m.weight), .s = raw(Projection.View, m.scales), .b = raw(Projection.View, m.biases) };
@@ -334,6 +334,7 @@ pub fn Gpu(comptime M: type) type {
             return if (comptime Bf16 != void) fast_ops.routedFused(g, layer, router_w, shared_router_w, dense, x, logits, shared_gate, shared_act, shared, picks, weights, y) else false;
         }
         pub fn supportsFusedArgmax(g: *const Self, w: Model.Matrix) bool {
+            if (w.isUtq()) return false;
             const proj = g.projection orelse return false;
             return proj.supportsFusedArgmax(w.params);
         }
