@@ -309,6 +309,9 @@ pub fn loadGpu(g: anytype, ckpt: anytype, model: anytype, a: std.mem.Allocator, 
     if (!@hasDecl(G, "UtqWeights") or G.UtqWeights == void) return p.reject("UTQ backend unavailable");
     const dev = if (G.kind == .metal) b.device else b.driver;
     g.utq = try G.UtqWeights.load(a, io, dir, dev, c, rows, p);
+    if (comptime G.kind == .metal) {
+        if (g.attention) |*k| if (k.stage_pipe == null and try @import("metal_attention_stage.zig").chosenUtq()) try k.loadStage(a, k.geometry);
+    }
     if (comptime G.kind == .cuda) {
         if (@hasDecl(G.UtqWeights, "bindRouting")) try g.utq.?.bindRouting(g);
     }
