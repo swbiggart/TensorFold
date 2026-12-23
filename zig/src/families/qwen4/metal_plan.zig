@@ -94,7 +94,8 @@ pub fn fit(c: *const cfg.Config, i: Inventory, o: Options, available: u64, p: *c
         }
         const all_pw = [_]usize{ 8192, 4096, 2048, 1024, 512, 256, 16 };
         const tfp6_override = o.metal4 and i.tfp6 and o.tfp6_prefill_rows > 0;
-        const wide_prefill = o.metal4 and (i.exl3 or i.utq or (i.tfp6 and !tfp6_override));
+        // UTQ kernels give one row the same bits at every width, so wide passes need no Metal 4 kernel set.
+        const wide_prefill = i.utq or (o.metal4 and (i.exl3 or (i.tfp6 and !tfp6_override)));
         const pw_start: usize = if (!wide_prefill)
             6
         else if (available >= @as(u64, 64) << 30)
